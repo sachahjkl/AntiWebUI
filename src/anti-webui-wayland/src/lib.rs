@@ -444,7 +444,8 @@ impl Ctx<'_> {
     pub fn raw_handles(&self, surface: SurfaceId) -> Option<(RawDisplayHandle, RawWindowHandle)> {
         let display =
             NonNull::new(self.conn.backend().display_ptr() as *mut _).expect("wl_display");
-        let surface = self.state.wl_surface(surface).expect("an open surface");
+        // A surface that closed has none: those who ask make do without, as they do elsewhere.
+        let surface = self.state.wl_surface(surface)?;
         let surface = NonNull::new(surface.id().as_ptr() as *mut _).expect("wl_surface");
         Some((
             RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display)),

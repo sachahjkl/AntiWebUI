@@ -7,6 +7,8 @@ use crate::conn::{State as Conn, link};
 use anti_webui_core::shared::{SharedSignal, shared_signal};
 use anti_webui_core::task::{Task, task};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -542,43 +544,140 @@ fn follow() {
         }
         // The data home too, to see `applications` made there.
         let watched: Vec<PathBuf> = dirs.into_iter().chain(data_home()).collect();
-        if !wait_for_change(&watched) {
+        let names: Vec<(PathBuf, OsString)> = data_search()
+            .iter()
+            .flat_map(|base| names_on_the_way(&base.join("applications")))
+            .collect();
+        if !wait_for_change(&watched, &names) {
             return;
         }
     }
 }
 
-/// Waits until something changes in `dirs`, and a moment more for what comes with it. False when
-/// changes can't be followed.
-fn wait_for_change(dirs: &[PathBuf]) -> bool {
-    // SAFETY: plain calls on a descriptor this owns and closes.
+/// The names in directories that a path goes through and that can change under it: each symbolic
+/// link on the way (switching a NixOS generation or a Nix profile points one elsewhere, and a
+/// watch on the directory it pointed to sees nothing, as that never changes), and the first part
+/// of it that isn't there yet.
+fn names_on_the_way(path: &Path) -> Vec<(PathBuf, OsString)> {
+    use std::path::Component;
+    fn parts(path: &Path) -> Vec<OsString> {
+        path.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_owned()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect()
+    }
+    let mut found = Vec::new();
+    let mut at = PathBuf::from("/");
+    let mut rest: std::collections::VecDeque<OsString> = parts(path).into();
+    let mut links = 0;
+    while let Some(name) = rest.pop_front() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&name);
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                found.push((at.clone(), name));
+                links += 1;
+                // A loop.
+                if links > 40 {
+                    break;
+                }
+                let Ok(target) = std::fs::read_link(&next) else {
+                    break;
+                };
+                if target.is_absolute() {
+                    at = PathBuf::from("/");
+                }
+                for part in parts(&target).into_iter().rev() {
+                    rest.push_front(part);
+                }
+            }
+            Ok(_) => at = next,
+            Err(_) => {
+                found.push((at, name));
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// Waits until something changes in `dirs`, or a name of `names` in its directory, and a moment
+/// more for what comes with it. False when changes can't be followed.
+fn wait_for_change(dirs: &[PathBuf], names: &[(PathBuf, OsString)]) -> bool {
+    // What each watch is for: everything in its directory (`None`), or only these names.
+    let mut watches: HashMap<i32, Option<HashSet<OsString>>> = HashMap::new();
+    // SAFETY: plain calls on a descriptor this owns and closes, and reading the events the kernel
+    // wrote into `buf`, each a header and then its name.
     unsafe {
         let fd = libc::inotify_init1(libc::IN_CLOEXEC);
         if fd < 0 {
             return false;
         }
-        let mask = libc::IN_CREATE
-            | libc::IN_DELETE
-            | libc::IN_CLOSE_WRITE
-            | libc::IN_MOVED_FROM
-            | libc::IN_MOVED_TO
-            | libc::IN_DELETE_SELF
-            | libc::IN_ATTRIB;
+        let in_names = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+        let all = in_names | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_ATTRIB;
+        let add = |dir: &Path, mask: u32| {
+            let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+            // A directory asked for twice is one watch, with both masks.
+            let wd = libc::inotify_add_watch(fd, path.as_ptr(), mask | libc::IN_MASK_ADD);
+            (wd >= 0).then_some(wd)
+        };
         for dir in dirs {
-            if let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
-                libc::inotify_add_watch(fd, path.as_ptr(), mask);
+            if let Some(wd) = add(dir, all) {
+                watches.insert(wd, None);
             }
         }
+        for (dir, name) in names {
+            if let Some(wd) = add(dir, in_names)
+                && let Some(set) = watches.entry(wd).or_insert_with(|| Some(HashSet::new()))
+            {
+                set.insert(name.clone());
+            }
+        }
+        let header = std::mem::size_of::<libc::inotify_event>();
         let mut buf = [0u8; 4096];
         let mut poll = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut ok = libc::poll(&mut poll, 1, -1) > 0;
+        let mut ok = false;
+        // Until an event that matters: one in a directory watched for its names may be another's.
+        'wait: while libc::poll(&mut poll, 1, -1) > 0 {
+            let read = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+            if read <= 0 {
+                break;
+            }
+            let read = read as usize;
+            let mut i = 0;
+            while i + header <= read {
+                let event: libc::inotify_event =
+                    std::ptr::read_unaligned(buf.as_ptr().add(i).cast());
+                let end = (i + header + event.len as usize).min(read);
+                let name = buf[i + header..end].split(|b| *b == 0).next();
+                let matters = event.mask & libc::IN_Q_OVERFLOW != 0
+                    || match watches.get(&event.wd) {
+                        Some(None) => true,
+                        Some(Some(set)) => {
+                            name.is_some_and(|n| set.contains(std::ffi::OsStr::from_bytes(n)))
+                        }
+                        None => false,
+                    };
+                if matters {
+                    ok = true;
+                    break 'wait;
+                }
+                i += header + event.len as usize;
+            }
+        }
         // A package manager writes many files at once.
-        while ok && libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) > 0 {
-            if libc::poll(&mut poll, 1, 300) <= 0 {
+        while ok && libc::poll(&mut poll, 1, 300) > 0 {
+            if libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) <= 0 {
                 break;
             }
         }

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use zbus::fdo::DBusProxy;
+use zbus::names::WellKnownName;
 use zbus::zvariant::OwnedValue;
 use zbus::{Connection, MatchRule, Message, MessageStream};
 
@@ -229,7 +230,8 @@ pub(crate) fn signal_of(msg: &Message) -> Option<(String, String, String)> {
 }
 
 /// Runs `serve` whenever `name` has an owner, stopping it when the name loses its owner and
-/// calling `gone`. A service that starts later is served from then on.
+/// calling `gone`. A service that starts later is served from then on. One that isn't running is
+/// asked for once, as the bus starts some only when something calls them (UPower on NixOS).
 pub(crate) async fn while_owned<F, Fut>(
     conn: &Connection,
     name: &'static str,
@@ -255,6 +257,10 @@ pub(crate) async fn while_owned<F, Fut>(
         Ok(n) => dbus.name_has_owner(n).await.unwrap_or(false),
         Err(_) => return,
     };
+    // One that isn't installed, or is disabled, answers with an error and is waited for.
+    if !has_owner && let Ok(n) = WellKnownName::try_from(name) {
+        has_owner = dbus.start_service_by_name(n, 0).await.is_ok();
+    }
     loop {
         if has_owner {
             let changes = &mut changes;

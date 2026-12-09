@@ -682,6 +682,7 @@ src/anti-webui-wayland-shell/
     - PipeWire が再起動したときの繋ぎ直しは、まだない。
   - `apps()`（feature `apps`）：
     - .desktop を読み、ロケールの名前と表示の条件（`NoDisplay`、`OnlyShowIn` など、`TryExec`）に従う。inotify で追従する。
+    - inotify は監視を始めるときにシンボリックリンクをたどり、その先のディレクトリを見る。NixOS の `/run/current-system/sw/share` や Nix のプロファイルは、世代が変わるとリンクが別のストアパスを指すようになり、古いほうのディレクトリは変わらない。そのため、データディレクトリへの道のりにあるリンクそれぞれと、まだない最初の部分も、その名前だけを親ディレクトリで見張る。
     - 検索は、名前の頭、語の頭、頭文字、汎用名、部分一致、キーワードの順に並べる。
     - アイコンはアイコンテーマの仕様どおりに探す（GTK の設定、kdeglobals、hicolor、pixmaps）。`icon_path(name, size)` は他の名前（トレイ、通知）にも使える。
     - 起動では、Exec のクォートとフィールドコードを処理し、二重 fork と `setsid` で切り離す。シェルの接続で取った `xdg_activation_v1` のトークンを渡す。`Terminal=true` は端末の中で動かす。

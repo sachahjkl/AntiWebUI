@@ -34,11 +34,18 @@ fn applications_are_read_searched_followed_and_launched() {
     let _ = std::fs::remove_dir_all(&root);
     let (home, system) = (root.join("home"), root.join("system"));
     let launched = root.join("launched");
+    // A data directory through a symbolic link, as NixOS's `/run/current-system/sw/share`, and
+    // one that isn't there yet.
+    let (current, later) = (root.join("current"), root.join("later"));
+    std::fs::create_dir_all(root.join("gen1/share/applications")).unwrap();
+    std::os::unix::fs::symlink(root.join("gen1"), &current).unwrap();
+    let data_dirs =
+        std::env::join_paths([system.clone(), current.join("share"), later.join("share")]).unwrap();
     // SAFETY: one test in this binary, before anything reads the environment.
     unsafe {
         std::env::set_var("HOME", &root);
         std::env::set_var("XDG_DATA_HOME", &home);
-        std::env::set_var("XDG_DATA_DIRS", &system);
+        std::env::set_var("XDG_DATA_DIRS", &data_dirs);
         std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
         std::env::set_var("XDG_CURRENT_DESKTOP", "ShojiWM");
         std::env::set_var("LANG", "ja_JP.UTF-8");
@@ -139,6 +146,25 @@ fn applications_are_read_searched_followed_and_launched() {
     std::fs::remove_file(apps_dir.join("ours.desktop")).unwrap();
     until("the removed application to go", || {
         a.get("ours.desktop").is_none()
+    });
+    // The link pointed elsewhere, as switching a generation does: by renaming a new link over it.
+    write(
+        &root.join("gen2/share/applications/delta.desktop"),
+        &entry("Delta", ""),
+    );
+    let next = root.join("current.tmp");
+    std::os::unix::fs::symlink(root.join("gen2"), &next).unwrap();
+    std::fs::rename(&next, &current).unwrap();
+    until("the application of the new generation", || {
+        a.get("delta.desktop").is_some()
+    });
+    // A data directory made.
+    write(
+        &later.join("share/applications/epsilon.desktop"),
+        &entry("Epsilon", ""),
+    );
+    until("the application of the new directory", || {
+        a.get("epsilon.desktop").is_some()
     });
 
     // Launching runs the command, with the field codes filled.
