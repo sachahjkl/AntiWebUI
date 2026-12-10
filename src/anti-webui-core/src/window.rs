@@ -85,6 +85,9 @@ pub struct WindowOptions {
     /// The size in logical pixels.
     pub width: i32,
     pub height: i32,
+    /// The smallest the user can make it, in logical pixels; 0 sets no limit on that axis.
+    pub min_width: i32,
+    pub min_height: i32,
     /// Keeps input from the window that opened it until it closes. A modal window is a dialog.
     pub modal: bool,
     /// The system is told it belongs to the window that opened it: it stays above it, and window
@@ -129,6 +132,8 @@ impl WindowOptions {
             title: String::new(),
             width: 640,
             height: 480,
+            min_width: 0,
+            min_height: 0,
             modal: false,
             dialog: false,
             decorations: DecorationMode::Auto,
@@ -148,6 +153,14 @@ impl WindowOptions {
     pub fn size(mut self, width: i32, height: i32) -> Self {
         self.width = width;
         self.height = height;
+        self
+    }
+
+    /// The smallest the user can make it, in logical pixels: the system's frame stops there.
+    /// The window can still be given less (a tiling window manager may ignore it).
+    pub fn min_size(mut self, width: i32, height: i32) -> Self {
+        self.min_width = width;
+        self.min_height = height;
         self
     }
 

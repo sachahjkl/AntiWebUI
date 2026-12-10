@@ -69,6 +69,11 @@ pub enum PopupKind {
     /// Takes input where it is, stays until it is removed, and appears at once. The platform
     /// doesn't keep it on the screen; the core keeps it in the window.
     Bubble,
+    /// Takes input where it is and stays until it is removed, as a bubble, but it can leave the
+    /// window: the platform places it and keeps it on the screen. It takes no grab, so the
+    /// keyboard stays with the window: suggestions under a field that is typed in. Nothing closes
+    /// it but the program (a press elsewhere, the window losing the keyboard).
+    List,
 }
 
 /// Where a popup goes relative to its anchor. "Start" and "end" are the anchor's left and right, or

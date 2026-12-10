@@ -160,6 +160,8 @@ impl Shared {
             CursorIcon::Grabbing | CursorIcon::Move => IDC_SIZEALL,
             CursorIcon::EwResize => IDC_SIZEWE,
             CursorIcon::NsResize => IDC_SIZENS,
+            CursorIcon::NwseResize => IDC_SIZENWSE,
+            CursorIcon::NeswResize => IDC_SIZENESW,
             CursorIcon::Crosshair => IDC_CROSS,
             CursorIcon::None => {
                 // SAFETY: plain call.

@@ -155,6 +155,7 @@ div()
 | `PopupKind::Menu`（既定） | プルダウン、メニュー | `xdg_popup` + grab | 閉じる | 受ける |
 | `PopupKind::Tooltip` | ツールチップ | `xdg_popup` | 閉じない | 素通り |
 | `PopupKind::Bubble` | 通知、インスペクタ、補完候補 | `wl_subsurface` | 閉じない | 受ける |
+| `PopupKind::List` | 入力中の欄の補完候補（ウィンドウの外まで出る） | `xdg_popup`（grab なし） | 閉じない（アプリが閉じる） | 受ける。キーボードはウィンドウに残る |
 
 種類と Wayland の役割の対応は Chromium の Ozone/Wayland と同じ（`kMenu` / `kTooltip` → `xdg_popup`、`kBubble` → `wl_subsurface`）。違いが 2 つある。
 

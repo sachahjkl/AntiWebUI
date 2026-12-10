@@ -394,6 +394,10 @@ pub enum CursorIcon {
     Move,
     EwResize,
     NsResize,
+    /// From the top-left corner to the bottom-right one, as a box's corners resize it.
+    NwseResize,
+    /// From the top-right corner to the bottom-left one.
+    NeswResize,
     Crosshair,
     /// No cursor at all.
     None,

@@ -72,6 +72,9 @@ pub struct WindowOptions {
     /// Initial size in logical pixels.
     pub width: i32,
     pub height: i32,
+    /// Not applied yet on this platform.
+    pub min_width: i32,
+    pub min_height: i32,
     /// Whether it opens on all of the screen.
     pub fullscreen: bool,
     pub decorations: DecorationMode,
@@ -92,6 +95,8 @@ impl Default for WindowOptions {
             app_id: String::new(),
             width: 640,
             height: 480,
+            min_width: 0,
+            min_height: 0,
             fullscreen: false,
             decorations: DecorationMode::Auto,
             parent: None,

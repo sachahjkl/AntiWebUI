@@ -21,6 +21,8 @@ pub(crate) fn names(icon: CursorIcon) -> &'static [&'static str] {
         CursorIcon::Move => &["move", "fleur"],
         CursorIcon::EwResize => &["ew-resize", "sb_h_double_arrow", "h_double_arrow"],
         CursorIcon::NsResize => &["ns-resize", "sb_v_double_arrow", "v_double_arrow"],
+        CursorIcon::NwseResize => &["nwse-resize", "size_fdiag", "bd_double_arrow"],
+        CursorIcon::NeswResize => &["nesw-resize", "size_bdiag", "fd_double_arrow"],
         CursorIcon::Crosshair => &["crosshair", "cross"],
         CursorIcon::Copy => &["copy", "dnd-copy"],
         CursorIcon::None => &[],
@@ -133,6 +135,8 @@ mod tests {
             CursorIcon::Move,
             CursorIcon::EwResize,
             CursorIcon::NsResize,
+            CursorIcon::NwseResize,
+            CursorIcon::NeswResize,
             CursorIcon::Crosshair,
             CursorIcon::Copy,
         ] {

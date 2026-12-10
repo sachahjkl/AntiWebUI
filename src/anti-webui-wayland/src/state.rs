@@ -455,6 +455,8 @@ impl State {
             CursorIcon::Move => Shape::Move,
             CursorIcon::EwResize => Shape::EwResize,
             CursorIcon::NsResize => Shape::NsResize,
+            CursorIcon::NwseResize => Shape::NwseResize,
+            CursorIcon::NeswResize => Shape::NeswResize,
             CursorIcon::Crosshair => Shape::Crosshair,
             CursorIcon::Copy => Shape::Copy,
             CursorIcon::None => return,

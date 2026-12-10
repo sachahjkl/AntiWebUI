@@ -185,6 +185,8 @@ pub(crate) fn cursor_of(icon: CursorIcon) -> Retained<NSCursor> {
         CursorIcon::EwResize => NSCursor::resizeLeftRightCursor(),
         #[allow(deprecated)]
         CursorIcon::NsResize => NSCursor::resizeUpDownCursor(),
+        // AppKit has no public diagonal resize cursor before macOS 15.
+        CursorIcon::NwseResize | CursorIcon::NeswResize => NSCursor::crosshairCursor(),
         CursorIcon::Crosshair => NSCursor::crosshairCursor(),
         CursorIcon::Copy => NSCursor::dragCopyCursor(),
     }

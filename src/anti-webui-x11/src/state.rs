@@ -319,12 +319,19 @@ impl State {
             )
             .map_err(err)?;
         }
+        let min = (options.min_width > 0 || options.min_height > 0).then(|| {
+            (
+                (options.min_width.max(0) as f64 * n).round() as i32,
+                (options.min_height.max(0) as f64 * n).round() as i32,
+            )
+        });
         let hints = WmSizeHints {
             size: Some((
                 x11rb::properties::WmSizeHintsSpecification::ProgramSpecified,
                 w,
                 h,
             )),
+            min_size: min,
             ..Default::default()
         };
         hints.set_normal_hints(conn, window).map_err(err)?;
