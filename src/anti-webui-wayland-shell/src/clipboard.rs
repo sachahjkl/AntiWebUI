@@ -3,6 +3,7 @@
 
 use crate::conn::{State as Conn, link};
 use anti_webui_core::shared::{SharedSignal, shared_signal};
+use anti_webui_core::task::{Task, task};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,6 +41,10 @@ pub(crate) struct Shared {
     primary: SharedSignal<Option<String>>,
     history: SharedSignal<Vec<String>>,
     limit: Mutex<usize>,
+    /// The types the clipboard's content is offered in, whatever they are.
+    mimes: SharedSignal<Vec<String>>,
+    /// The offer of the clipboard's content, to read a type of it on demand.
+    offer: Mutex<Option<offer::ZwlrDataControlOfferV1>>,
 }
 
 impl Shared {
@@ -74,6 +79,8 @@ pub fn clipboard() -> Clipboard {
                 primary: shared_signal(None),
                 history: shared_signal(Vec::new()),
                 limit: Mutex::new(50),
+                mimes: shared_signal(Vec::new()),
+                offer: Mutex::new(None),
             });
             let device = manager.get_data_device(seat, &link.qh, shared.clone());
             link.sync();
@@ -126,19 +133,74 @@ impl Clipboard {
 
     /// Puts text on the clipboard, for every program.
     pub fn set_text(&self, text: impl Into<String>) {
+        let bytes: Arc<[u8]> = text.into().into_bytes().into();
+        self.offer_all(
+            TEXT.iter()
+                .map(|m| ((*m).to_owned(), bytes.clone()))
+                .collect(),
+        );
+    }
+
+    /// Puts data on the clipboard in several types at once, each with its own bytes: files as
+    /// `text/uri-list` and `x-special/gnome-copied-files`, say. A program pastes the type it
+    /// prefers.
+    pub fn set_data(&self, data: Vec<(String, Vec<u8>)>) {
+        self.offer_all(data.into_iter().map(|(m, b)| (m, b.into())).collect());
+    }
+
+    fn offer_all(&self, data: Payload) {
         let (Some(l), Some(conn)) = (self.0, link()) else {
             return;
         };
-        let s = l
-            .manager
-            .create_data_source(&conn.qh, Arc::new(text.into()));
-        for mime in TEXT {
-            s.offer(mime.to_owned());
+        let mimes: Vec<String> = data.iter().map(|(m, _)| m.clone()).collect();
+        let s = l.manager.create_data_source(&conn.qh, Arc::new(data));
+        for mime in mimes {
+            s.offer(mime);
         }
         l.device.set_selection(Some(&s));
         conn.flush();
     }
+
+    /// Empties the clipboard: what was cut and pasted can't be pasted again.
+    pub fn clear(&self) {
+        let (Some(l), Some(conn)) = (self.0, link()) else {
+            return;
+        };
+        l.device.set_selection(None);
+        conn.flush();
+    }
+
+    /// The types the clipboard's content is offered in, in the owner's order; none while it is
+    /// empty.
+    pub fn mime_types(&self) -> Vec<String> {
+        self.0.map(|l| l.shared.mimes.get()).unwrap_or_default()
+    }
+
+    /// The clipboard's content in `mime`, read on a worker: none if it is not offered in that
+    /// type or its owner doesn't answer.
+    pub fn read(&self, mime: &str) -> Task<Option<Vec<u8>>> {
+        let this = self.0;
+        let mime = mime.to_owned();
+        task(move || {
+            let l = this?;
+            let conn = link()?;
+            let offer = l.shared.offer.lock().ok()?.clone()?;
+            if !l.shared.mimes.with(|m| m.contains(&mime)) {
+                return None;
+            }
+            let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).ok()?;
+            offer.receive(mime, write.as_fd());
+            conn.flush();
+            drop(write);
+            let mut buf = Vec::new();
+            std::fs::File::from(read).read_to_end(&mut buf).ok()?;
+            Some(buf)
+        })
+    }
 }
+
+/// What a source of this program offers: each type with its bytes.
+type Payload = Vec<(String, Arc<[u8]>)>;
 
 /// The offers going on, which go when another takes their place.
 #[derive(Default)]
@@ -168,16 +230,24 @@ impl Dispatch<device::ZwlrDataControlDeviceV1, Arc<Shared>> for Conn {
         } else {
             &mut conn.clipboard.selection
         };
+        let mimes = new
+            .as_ref()
+            .and_then(|n| n.data::<Mimes>())
+            .and_then(|m| m.lock().ok().map(|m| m.clone()))
+            .unwrap_or_default();
+        if !primary {
+            // The offer kept for reading changes before the old one goes.
+            if let Ok(mut kept) = shared.offer.lock() {
+                *kept = new.clone();
+            }
+            shared.mimes.set(mimes.clone());
+        }
         if let Some(old) = std::mem::replace(slot, new.clone()) {
             old.destroy();
         }
         let Some(new) = new else {
             return;
         };
-        let mimes = new
-            .data::<Mimes>()
-            .and_then(|m| m.lock().ok().map(|m| m.clone()))
-            .unwrap_or_default();
         let Some(mime) = TEXT.iter().find(|t| mimes.iter().any(|m| m == *t)) else {
             return;
         };
@@ -221,20 +291,26 @@ impl Dispatch<offer::ZwlrDataControlOfferV1, Mimes> for Conn {
     }
 }
 
-impl Dispatch<source::ZwlrDataControlSourceV1, Arc<String>> for Conn {
+impl Dispatch<source::ZwlrDataControlSourceV1, Arc<Payload>> for Conn {
     fn event(
         _: &mut Self,
         source: &source::ZwlrDataControlSourceV1,
         event: source::Event,
-        text: &Arc<String>,
+        data: &Arc<Payload>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
-            source::Event::Send { fd, .. } => {
-                let text = text.clone();
+            source::Event::Send { mime_type, fd } => {
+                let Some(bytes) = data
+                    .iter()
+                    .find(|(m, _)| *m == mime_type)
+                    .map(|(_, b)| b.clone())
+                else {
+                    return;
+                };
                 std::thread::spawn(move || {
-                    let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+                    let _ = std::fs::File::from(fd).write_all(&bytes);
                 });
             }
             source::Event::Cancelled => source.destroy(),

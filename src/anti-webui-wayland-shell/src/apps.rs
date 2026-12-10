@@ -33,6 +33,8 @@ pub struct Application {
     pub icon: Option<String>,
     pub keywords: Vec<String>,
     pub categories: Vec<String>,
+    /// The `MimeType=` list: the types of file it says it opens, like `text/plain`.
+    pub mime_types: Vec<String>,
     /// It runs in a terminal.
     pub terminal: bool,
     /// What else it can be started to do, like a new private window.
@@ -80,7 +82,32 @@ impl Application {
     /// application in its own place, such as `systemd-run --user --scope … --`.
     pub fn launch_in(&self, prefix: Vec<String>) -> Task<Result<(), ServiceError>> {
         let (exec, context) = (self.exec.clone(), self.context.clone());
-        task(move || launch(&exec, &context, &prefix))
+        task(move || launch(&exec, &context, &[], &prefix))
+    }
+
+    /// Starts it to open `files` (absolute paths), its command line after `prefix` as in
+    /// [`launch_in`](Self::launch_in). `%F` and `%U` take them all; with `%f` or `%u`, each
+    /// file starts an instance of its own, as the spec says.
+    pub fn open_files_in(
+        &self,
+        files: Vec<PathBuf>,
+        prefix: Vec<String>,
+    ) -> Task<Result<(), ServiceError>> {
+        let (exec, context) = (self.exec.clone(), self.context.clone());
+        task(move || {
+            let single = split_exec(&exec)
+                .unwrap_or_default()
+                .iter()
+                .any(|a| a == "%f" || a == "%u");
+            if single && files.len() > 1 {
+                for file in &files {
+                    launch(&exec, &context, std::slice::from_ref(file), &prefix)?;
+                }
+                Ok(())
+            } else {
+                launch(&exec, &context, &files, &prefix)
+            }
+        })
     }
 }
 
@@ -96,7 +123,7 @@ impl AppAction {
     /// [`Application::launch_in`] for the action.
     pub fn launch_in(&self, prefix: Vec<String>) -> Task<Result<(), ServiceError>> {
         let (exec, context) = (self.exec.clone(), self.context.clone());
-        task(move || launch(&exec, &context, &prefix))
+        task(move || launch(&exec, &context, &[], &prefix))
     }
 }
 
@@ -473,6 +500,7 @@ fn read_app(
         icon,
         keywords: g.list("Keywords"),
         categories: g.list("Categories"),
+        mime_types: g.list("MimeType"),
         terminal: g.bool("Terminal"),
         actions,
         exec,
@@ -733,12 +761,18 @@ fn split_exec(exec: &str) -> Option<Vec<String>> {
     Some(args)
 }
 
-/// The arguments with the field codes put in or taken out: no files or URLs are given.
-fn expand(args: Vec<String>, context: &Context) -> Vec<String> {
+/// The arguments with the field codes put in or taken out: `files` go to `%f`, `%F`, `%u` and
+/// `%U` (as `file://` URLs for the last two); a command without these codes gets none.
+fn expand(args: Vec<String>, context: &Context, files: &[PathBuf]) -> Vec<String> {
+    let path = |p: &PathBuf| p.to_string_lossy().into_owned();
     let mut out = Vec::new();
     for arg in args {
         match arg.as_str() {
-            "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            "%f" => out.extend(files.first().map(path)),
+            "%F" => out.extend(files.iter().map(path)),
+            "%u" => out.extend(files.first().map(|p| file_url(p))),
+            "%U" => out.extend(files.iter().map(|p| file_url(p))),
+            "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
             "%i" => {
                 if let Some(icon) = &context.icon {
                     out.push("--icon".into());
@@ -765,6 +799,20 @@ fn expand(args: Vec<String>, context: &Context) -> Vec<String> {
         }
     }
     out
+}
+
+/// A `file://` URL for an absolute path, its bytes outside the unreserved ones and `/`
+/// percent-encoded.
+pub fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
 }
 
 /// How to run a command in a terminal: `$TERMINAL`, or the first of the common ones there is.
@@ -805,11 +853,17 @@ fn in_terminal(argv: Vec<String>) -> Option<Vec<String>> {
     )
 }
 
-fn launch(exec: &str, context: &Context, prefix: &[String]) -> Result<(), ServiceError> {
+fn launch(
+    exec: &str,
+    context: &Context,
+    files: &[PathBuf],
+    prefix: &[String],
+) -> Result<(), ServiceError> {
     let failed = |why: String| ServiceError::Failed(why);
     let mut argv = expand(
         split_exec(exec).ok_or_else(|| failed(format!("can't read Exec={exec}")))?,
         context,
+        files,
     );
     if argv.is_empty() {
         return Err(failed("Exec is empty".into()));
@@ -1184,7 +1238,7 @@ mod tests {
         assert_eq!(split_exec(r#"broken "quote"#), None);
         let args = split_exec("app %i --name=%c %k %f 100%%").unwrap();
         assert_eq!(
-            expand(args, &context()),
+            expand(args, &context(), &[]),
             [
                 "app",
                 "--icon",
@@ -1197,6 +1251,35 @@ mod tests {
         // The value's own escapes come first.
         assert_eq!(unescape(r"a\sb\\c"), r"a b\c");
         assert_eq!(split_list(r"a;b\;c;;"), ["a", "b;c"]);
+    }
+
+    #[test]
+    fn files_fill_their_field_codes() {
+        let files = [PathBuf::from("/d/a b.txt"), PathBuf::from("/d/é.txt")];
+        let args = |exec: &str| split_exec(exec).unwrap();
+        assert_eq!(
+            expand(args("edit %F"), &context(), &files),
+            ["edit", "/d/a b.txt", "/d/é.txt"]
+        );
+        assert_eq!(
+            expand(args("edit %U"), &context(), &files),
+            ["edit", "file:///d/a%20b.txt", "file:///d/%C3%A9.txt"]
+        );
+        assert_eq!(
+            expand(args("edit %f"), &context(), &files[..1]),
+            ["edit", "/d/a b.txt"]
+        );
+        assert_eq!(expand(args("term"), &context(), &files), ["term"]);
+    }
+
+    #[test]
+    fn mime_types_are_read_as_a_list() {
+        let text = "[Desktop Entry]\nType=Application\nName=Pad\nExec=pad %F\nMimeType=text/plain;text/x-csrc;\n";
+        let app = read_app("pad.desktop", Path::new("/pad.desktop"), text, &[], &[]).unwrap();
+        assert_eq!(app.mime_types, ["text/plain", "text/x-csrc"]);
+        let none = text.replace("MimeType=text/plain;text/x-csrc;\n", "");
+        let app = read_app("pad.desktop", Path::new("/pad.desktop"), &none, &[], &[]).unwrap();
+        assert!(app.mime_types.is_empty());
     }
 
     #[test]

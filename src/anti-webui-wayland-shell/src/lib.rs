@@ -73,7 +73,7 @@ mod tray;
 mod workspaces;
 
 #[cfg(feature = "apps")]
-pub use apps::{AppAction, Application, Apps, apps, icon_path};
+pub use apps::{AppAction, Application, Apps, apps, file_url, icon_path};
 #[cfg(feature = "audio")]
 pub use audio::{
     Audio, AudioCard, AudioDevice, AudioPort, AudioProfile, AudioStream, audio,
