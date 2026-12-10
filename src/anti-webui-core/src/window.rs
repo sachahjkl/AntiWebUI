@@ -11,6 +11,7 @@ use crate::platform::PlatformRequest;
 use crate::reactive::{Owner, Signal, batch, create_root, on_cleanup, signal};
 use crate::settings::Settings;
 use crate::tree::{Document, with_doc};
+use crate::ui::Wants;
 use crate::view::{IntoView, View};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -368,15 +369,17 @@ pub(crate) struct Info {
 /// What the windows not being worked on keep.
 #[derive(Default)]
 struct Parked {
-    doc: Document,
+    doc: Box<Document>,
     animation: crate::animation::Locals,
     access: crate::access::Locals,
     view: crate::view::Locals,
     info: Info,
+    /// What it wanted when it was left, which holds until it is worked on again.
+    wants: Wants,
 }
 
 impl Parked {
-    /// Trades what this holds for what the thread-locals hold.
+    /// Trades what this holds for what the thread-locals hold, but for `wants`.
     fn swap(&mut self) {
         crate::tree::swap_doc(&mut self.doc);
         crate::animation::swap_locals(&mut self.animation);
@@ -478,15 +481,45 @@ pub(crate) fn activate(id: u64) {
     if id == 0 || id == current {
         return;
     }
+    #[cfg(test)]
+    SWITCHES.with(|s| s.set(s.get() + 1));
+    // Read before it is left: nothing changes it until it is worked on again.
+    let wants = if current == 0 {
+        Wants::default()
+    } else {
+        crate::ui::wants()
+    };
     let mut parked = PARKED
         .with(|p| p.borrow_mut().remove(&id))
         .unwrap_or_default();
     parked.swap();
+    parked.wants = wants;
     // What a closed window left is let go; see `forget_active`.
     if current != 0 {
         PARKED.with(|p| p.borrow_mut().insert(current, parked));
     }
     ACTIVE.with(|a| a.set(id));
+}
+
+/// What window `id` wants, without switching to it: see [`Wants`].
+pub(crate) fn wants(id: u64) -> Wants {
+    if id == ACTIVE.with(Cell::get) {
+        return crate::ui::wants();
+    }
+    PARKED
+        .with(|p| p.borrow().get(&id).map(|p| p.wants))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread switched windows, for tests of what must not switch.
+    static SWITCHES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn switches() -> u64 {
+    SWITCHES.with(Cell::get)
 }
 
 /// Switches to a window until dropped.
@@ -832,6 +865,19 @@ pub fn take_commands() -> Vec<(WindowId, Command)> {
     PENDING.with(|p| std::mem::take(&mut p.borrow_mut().commands))
 }
 
+/// Whether a window of this thread was told to close, which it does once the handlers of the
+/// thread are done. Until then nothing more should run in it: what it shows went with the owner
+/// that closed it, like the signals its handlers write.
+#[doc(hidden)]
+pub fn closing(window: WindowId) -> bool {
+    PENDING.with(|p| {
+        p.borrow()
+            .commands
+            .iter()
+            .any(|(w, c)| *w == window && *c == Command::Close)
+    })
+}
+
 /// Whether something is waiting for [`take_opens`], [`take_spawns`] or [`take_commands`].
 #[doc(hidden)]
 pub fn has_pending() -> bool {
@@ -912,8 +958,15 @@ pub fn run_roots(now: std::time::Instant) {
         .is_none_or(|at| now.saturating_duration_since(at) >= ROOT_FRAME);
     let mut ran = false;
     for id in roots {
+        let wants = wants(id.0);
+        let timers = wants.timer.is_some_and(|at| at <= now);
+        let frame = frame_due && wants.frame;
+        if !timers && !frame {
+            continue;
+        }
         within(id.0, || {
             crate::animation::run_timers(now);
+            // A timer may have asked for a frame, or cancelled the one asked for.
             if frame_due && crate::animation::frame_requested() {
                 crate::animation::run_frame_callbacks(now);
                 ran = true;
@@ -928,19 +981,13 @@ pub fn run_roots(now: std::time::Instant) {
 /// When the roots of this thread next have something to do: a timer that is due, or a frame.
 #[doc(hidden)]
 pub fn roots_deadline() -> Option<std::time::Instant> {
-    let frame = roots()
-        .into_iter()
-        .any(|id| within(id.0, crate::animation::frame_requested))
-        .then(|| {
-            ROOT_FRAME_AT
-                .with(Cell::get)
-                .map_or_else(std::time::Instant::now, |at| at + ROOT_FRAME)
-        });
-    roots()
-        .into_iter()
-        .filter_map(|id| within(id.0, crate::animation::next_timer))
-        .chain(frame)
-        .min()
+    let wants: Vec<Wants> = roots().into_iter().map(|id| wants(id.0)).collect();
+    let frame = wants.iter().any(|w| w.frame).then(|| {
+        ROOT_FRAME_AT
+            .with(Cell::get)
+            .map_or_else(std::time::Instant::now, |at| at + ROOT_FRAME)
+    });
+    wants.iter().filter_map(|w| w.timer).chain(frame).min()
 }
 
 /// Whether [`quit`] was called.
@@ -1176,4 +1223,100 @@ pub fn toggle_window_maximized() {
 /// Shows the system's menu for the window where the pointer is, if it has one.
 pub fn show_window_menu() {
     with_doc(|d| d.request(PlatformRequest::ShowWindowMenu));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Ui;
+    use crate::animation::set_timeout;
+    use crate::channel::pump;
+    use crate::reactive::effect;
+    use crate::view::div;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_drain_switches_only_to_the_windows_whose_channels_got_something() {
+        let got = Rc::new(Cell::new(0));
+        let senders: Rc<RefCell<Vec<UiSender<u32>>>> = Rc::default();
+        let _uis: Vec<Ui> = (0..8)
+            .map(|_| {
+                let (senders, got) = (senders.clone(), got.clone());
+                Ui::new(move || {
+                    for _ in 0..4 {
+                        let got = got.clone();
+                        let sender = ui_channel(move |n: u32| got.set(got.get() + n));
+                        senders.borrow_mut().push(sender);
+                    }
+                    div()
+                })
+            })
+            .collect();
+        let before = switches();
+        pump();
+        assert_eq!(switches(), before, "nothing came");
+        // Channel 5 is in the second window; the last one is being worked on.
+        senders.borrow()[5].send(2);
+        senders.borrow()[5].send(3);
+        pump();
+        assert_eq!(got.get(), 5);
+        assert_eq!(switches() - before, 2, "there and back");
+        pump();
+        assert_eq!(switches() - before, 2, "it was emptied");
+    }
+
+    #[test]
+    fn what_a_window_wants_is_known_without_switching_and_follows_its_changes() {
+        let armed = signal(false);
+        let timeout = Rc::new(Cell::new(None));
+        let a = Ui::new(div);
+        let t = timeout.clone();
+        let b = Ui::new(move || {
+            effect(move || {
+                if armed.get() {
+                    t.set(Some(set_timeout(Duration::from_secs(1), || {})));
+                }
+            });
+            div()
+        });
+        let now = Instant::now();
+        // A is worked on from here: B stays parked.
+        activate(a.window().get());
+        let before = switches();
+        assert_eq!(b.next_deadline(now), None);
+        assert!(!b.animating());
+        assert_eq!(switches(), before, "B is idle: asking doesn't switch to it");
+
+        // B's effect runs in B, from A: B is left with a timer, and what it wants says so.
+        armed.set(true);
+        assert_eq!(active_id(), a.window().get());
+        let before = switches();
+        let due = b.next_deadline(now).expect("B has a timer");
+        assert!(due > now && due <= Instant::now() + Duration::from_secs(1));
+        assert_eq!(a.next_deadline(now), None, "A has none");
+        assert_eq!(switches(), before);
+
+        // Cancelling it from A switches to B, and leaves B wanting nothing again.
+        timeout.take().unwrap().cancel();
+        assert_eq!(active_id(), a.window().get());
+        assert_eq!(b.next_deadline(now), None);
+    }
+
+    #[test]
+    fn roots_with_nothing_due_are_not_switched_to() {
+        let roots: Vec<WindowHandle> = (0..4)
+            .map(|_| {
+                let handle = WindowHandle::waiting(allocate());
+                start_root(handle.clone(), Box::new(|| {}));
+                handle
+            })
+            .collect();
+        let before = switches();
+        run_roots(Instant::now());
+        assert_eq!(roots_deadline(), None);
+        assert_eq!(switches(), before);
+        for root in roots {
+            stop_root(root.id());
+        }
+    }
 }

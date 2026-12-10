@@ -630,6 +630,16 @@ impl<K: Copy + Eq> Windows<K> {
             .find(|e| e.key == key)
             .map(|e| &mut e.runner)
     }
+
+    /// The runner of a window that isn't about to close, for what the platform brings it. One
+    /// that something on the thread closed, as when the owner it was opened under went, closes
+    /// once the handlers are done; its events and frames until then would run what is gone.
+    fn live(&mut self, key: K) -> Option<&mut Runner> {
+        self.entries
+            .iter_mut()
+            .find(|e| e.key == key && !anti_webui_core::window::closing(e.id))
+            .map(|e| &mut e.runner)
+    }
 }
 
 /// Implements [`Platform`] for a backend's session, which has methods of these names.
@@ -644,7 +654,7 @@ macro_rules! platform_for {
         impl $backend::Handlers for Windows<$backend::WindowKey> {
             type Handler = Runner;
             fn handler(&mut self, key: $backend::WindowKey) -> Option<&mut Runner> {
-                self.find(key)
+                self.live(key)
             }
         }
 

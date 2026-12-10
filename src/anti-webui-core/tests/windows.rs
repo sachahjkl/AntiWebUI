@@ -385,3 +385,36 @@ fn a_thread_without_a_window_animates_on_frames_of_its_own() {
     assert_eq!(roots_deadline(), None);
     assert!(stop_root(id));
 }
+
+/// A window closed by something on its thread, like the owner it was opened under going, closes
+/// once the handlers are done: until then it says so, and the app runs nothing more in it.
+#[test]
+fn a_window_told_to_close_is_closing_until_the_app_closes_it() {
+    let open = signal(true);
+    let mut a = Ui::new(move || {
+        div().child(anti_webui_core::prelude::show(
+            move || open.get(),
+            || {
+                // As a layer surface is, which closes with the owner it was opened under.
+                let handle = open_window(WindowOptions::new(), div);
+                on_cleanup(move || handle.close());
+                div()
+            },
+        ))
+    });
+    show(&mut a);
+    let b = open_asked();
+    assert!(!anti_webui_core::window::closing(b.window()));
+    open.set(false);
+    a.update();
+    assert!(
+        anti_webui_core::window::closing(b.window()),
+        "its owner went"
+    );
+    assert!(!anti_webui_core::window::closing(a.window()));
+    assert_eq!(take_commands(), vec![(b.window(), Command::Close)]);
+    assert!(
+        !anti_webui_core::window::closing(b.window()),
+        "the app has it"
+    );
+}

@@ -702,12 +702,13 @@ impl Default for Document {
 }
 
 thread_local! {
-    /// The document of the window being worked on; see `crate::window`.
-    static DOC: RefCell<Document> = RefCell::new(Document::default());
+    /// The document of the window being worked on; see `crate::window`. Boxed so that a switch of
+    /// window trades a pointer: the document itself is several kilobytes.
+    static DOC: RefCell<Box<Document>> = RefCell::new(Box::default());
 }
 
 /// Trades the document of the window being worked on for `other`.
-pub(crate) fn swap_doc(other: &mut Document) {
+pub(crate) fn swap_doc(other: &mut Box<Document>) {
     DOC.with(|d| std::mem::swap(&mut *d.borrow_mut(), other));
 }
 

@@ -445,3 +445,64 @@ fn a_context_menu_opens_where_it_is_pressed() {
     key(&mut ui, NamedKey::Escape);
     assert!(!has_text("First"));
 }
+
+/// Submenus one under the other, each fading out as it goes, as a tray's can be: the pointer
+/// going down them opens each in turn, though the one before is still up as the next comes.
+#[test]
+fn the_next_submenu_opens_while_the_one_before_fades() {
+    let mut ui = start(move || {
+        column_of(menu_with(
+            || true,
+            || {},
+            MenuOptions::new(),
+            |m| {
+                move || {
+                    let row = |i: usize, label: &'static str, inside: &'static str| {
+                        m.submenu(i, div().w(120.0).h(24.0).child(text(label)), move |sub| {
+                            // Up after it closed, for as long as it takes to fade out.
+                            let fade = follow(
+                                move || if sub.open() { 1.0_f32 } else { 0.0 },
+                                Transition::ms(200).linear(),
+                            );
+                            sub.hold_while(move || fade.get() > 0.0);
+                            move || div().w(120.0).h(24.0).child(text(inside))
+                        })
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(row(0, "One", "Inside one"))
+                        .child(row(1, "Two", "Inside two"))
+                        .child(row(2, "Three", "Inside three"))
+                }
+            },
+        ))
+    });
+    let shown = popups_shown(&mut ui);
+    assert_eq!(shown.len(), 1);
+    place(&mut ui, &shown[0]);
+    for (row, inside) in [
+        ("One", "Inside one"),
+        ("Two", "Inside two"),
+        ("Three", "Inside three"),
+    ] {
+        let (x, y) = middle_of(row);
+        pointer_at(&mut ui, x, y);
+        wait(&mut ui, 300);
+        let shown = popups_shown(&mut ui);
+        assert_eq!(shown.len(), 1, "{inside} has a popup");
+        // Beside its row, as it asks, and not over the next row.
+        let p = &shown[0];
+        ui.handle_event(anti_webui_core::event::WindowEvent::PopupConfigured {
+            id: p.id,
+            origin: anti_webui_core::geometry::PointI::new(
+                p.anchor.right() + p.gap - p.geometry.x,
+                p.anchor.y - p.geometry.y,
+            ),
+            size: p.wanted,
+        });
+        // Halfway in, so that it fades out from there when the next one comes.
+        run(&mut ui, 100);
+        assert!(has_text(inside), "{inside} is up");
+    }
+}

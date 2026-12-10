@@ -764,3 +764,42 @@ fn a_popup_closed_from_outside_has_no_surface_to_go_on() {
     );
     assert!(closes(&ui.take_requests()).contains(&p.id));
 }
+
+/// As a menu made again when what is in it changes, as a tray's is: the new one comes while the
+/// old one is still up, and the old one going closes the new one too, as they answer to one
+/// `open`. Nothing is left to show, and nothing is shown.
+#[test]
+fn a_menu_that_closing_the_others_takes_away_isn_t_shown() {
+    let open = signal(true);
+    let again = signal(false);
+    let mut ui = mount(120, move || {
+        div()
+            .w(100.0)
+            .h(50.0)
+            .child(show(
+                move || open.get(),
+                move || {
+                    popup()
+                        .on_dismiss(move || open.set(false))
+                        .child(div().w(100.0).h(40.0))
+                },
+            ))
+            .child(show(
+                move || open.get() && again.get(),
+                move || {
+                    popup()
+                        .on_dismiss(move || open.set(false))
+                        .child(div().w(100.0).h(40.0))
+                },
+            ))
+    });
+    let first = opened(&mut ui, (0, 50));
+    again.set(true);
+    ui.update();
+    let reqs = ui.take_requests();
+    assert!(!open.get_untracked());
+    assert_eq!(closes(&reqs), [first.id]);
+    assert!(shows(&reqs).is_empty(), "{reqs:?}");
+    ui.update();
+    assert!(shows(&ui.take_requests()).is_empty());
+}
