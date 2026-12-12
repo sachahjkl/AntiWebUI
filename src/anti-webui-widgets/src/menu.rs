@@ -392,6 +392,7 @@ impl MenuState {
     }
 
     fn activate(&self, i: usize) {
+        self.cancel_hover();
         match self.row(i) {
             Some(Row::Item(choice)) if !untrack(|| choice.off()) => {
                 self.close_all();
@@ -404,20 +405,35 @@ impl MenuState {
         }
     }
 
-    fn hover(&self, i: usize, inside: bool) {
+    fn cancel_hover(&self) {
         if let Some(running) = self.timer.get_untracked() {
             running.cancel();
             self.timer.set(None);
         }
+    }
+
+    fn hover(&self, i: usize, inside: bool) {
+        // A late leave must not cancel another row's timer or clear keyboard focus.
+        if !inside && (self.keyed.get_untracked() || self.lit.get_untracked() != Some(i)) {
+            return;
+        }
+        self.cancel_hover();
+        let open = self.sub_open.get_untracked();
         if !inside {
+            // Keep the parent lit across the gap to its open submenu.
+            self.lit.set(open);
             return;
         }
         self.lit.set(Some(i));
         self.keyed.set(false);
-        if self.sub_open.get_untracked() != Some(i) {
+        let next = matches!(self.row(i), Some(Row::Submenu)).then_some(i);
+        if open != next {
             let sub_open = self.sub_open;
-            // A row that opens nothing closes what another one opened.
-            let wait = set_timeout(SUBMENU_AFTER, move || sub_open.set(Some(i)));
+            let timer = self.timer;
+            let wait = set_timeout(SUBMENU_AFTER, move || {
+                timer.set(None);
+                sub_open.set(next);
+            });
             self.timer.set(Some(wait));
         }
     }
@@ -460,6 +476,7 @@ impl MenuState {
             _ => return,
         };
         e.prevent_default();
+        self.cancel_hover();
         self.sub_open.set(None);
         self.keyed.set(true);
         self.lit.set(next);
@@ -470,6 +487,7 @@ impl MenuState {
 
     /// Forgets the rows of what was shown before: they are made again each time it opens.
     fn reset(&self) {
+        self.cancel_hover();
         self.rows.set(Vec::new());
         self.refs.set(Vec::new());
         self.lit.set(None);

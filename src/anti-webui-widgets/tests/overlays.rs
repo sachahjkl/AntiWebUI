@@ -3,7 +3,7 @@
 mod common;
 
 use anti_webui_core::Ui;
-use anti_webui_core::event::{Modifiers, NamedKey, PointerButton};
+use anti_webui_core::event::{Modifiers, NamedKey, PointerButton, WindowEvent};
 use anti_webui_core::prelude::*;
 use anti_webui_widgets::*;
 use common::*;
@@ -380,6 +380,59 @@ fn a_submenu_opens_with_the_keys_and_comes_back() {
 }
 
 #[test]
+fn menu_hover_follows_the_pointer_out_of_the_popup() {
+    let state = Rc::new(Cell::new(None));
+    let capture = state.clone();
+    let mut ui = start(move || {
+        column_of(styled_menu(
+            || true,
+            || {},
+            entries(Rc::default()),
+            MenuParts::new().surface(move |el, menu| {
+                capture.set(Some(menu));
+                el
+            }),
+        ))
+    });
+    let shown = popups_shown(&mut ui);
+    place(&mut ui, &shown[0]);
+    let menu = state.get().unwrap();
+    for (label, i) in [("First", 0), ("More", 4), ("Third", 3)] {
+        let (x, y) = middle_of(label);
+        pointer_at(&mut ui, x, y);
+        assert_eq!(menu.lit(), Some(i));
+    }
+    wait(&mut ui, 300);
+    assert!(!menu.is_open(3));
+    assert!(!menu.is_open(4));
+    ui.handle_event(WindowEvent::PointerLeft);
+    assert_eq!(menu.lit(), None);
+
+    let (x, y) = middle_of("More");
+    pointer_at(&mut ui, x, y);
+    key(&mut ui, NamedKey::End);
+    ui.handle_event(WindowEvent::PointerLeft);
+    wait(&mut ui, 300);
+    assert!(menu.keyed());
+    assert_eq!(menu.lit(), Some(4));
+    assert!(!menu.is_open(4));
+}
+
+#[test]
+fn closing_a_submenu_opened_with_right_cancels_the_pending_hover() {
+    let mut ui = open_menu(Rc::default());
+    let (x, y) = middle_of("More");
+    pointer_at(&mut ui, x, y);
+    key(&mut ui, NamedKey::ArrowRight);
+    let shown = popups_shown(&mut ui);
+    place(&mut ui, &shown[0]);
+    key(&mut ui, NamedKey::ArrowLeft);
+    assert!(!has_text("Inner one"));
+    wait(&mut ui, 300);
+    assert!(!has_text("Inner one"));
+}
+
+#[test]
 fn a_submenu_opens_when_the_pointer_rests_on_its_row() {
     let log: Rc<Cell<&'static str>> = Rc::default();
     let mut ui = open_menu(log);
@@ -388,8 +441,12 @@ fn a_submenu_opens_when_the_pointer_rests_on_its_row() {
     assert!(!has_text("Inner one"));
     wait(&mut ui, 300);
     assert!(has_text("Inner one"));
+    ui.handle_event(WindowEvent::PointerLeft);
+    wait(&mut ui, 300);
+    assert!(has_text("Inner one"), "crossing to the submenu");
     let (x, y) = middle_of("First");
     pointer_at(&mut ui, x, y);
+    assert!(has_text("Inner one"), "closing waits too");
     wait(&mut ui, 300);
     assert!(!has_text("Inner one"), "another row closes it");
 }
