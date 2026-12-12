@@ -24,6 +24,8 @@ serde_json = { version = "1", optional = true }
 zbus = { version = "5.15", optional = true, default-features = false, features = ["async-io"] }
 async-executor = { version = "1.11", optional = true }
 async-lock = { version = "3.3", optional = true }
+async-channel = { version = "2.5", optional = true }
+async-io = { version = "2.6", optional = true }
 futures-lite = { version = "2.6", optional = true }
 libloading = { workspace = true, optional = true }
 
@@ -41,7 +43,7 @@ battery = ["dbus"]
 ## Power profiles through power-profiles-daemon.
 power-profiles = ["dbus"]
 ## Bluetooth adapters and devices through BlueZ.
-bluetooth = ["dbus"]
+bluetooth = ["dbus", "dep:async-channel", "dep:async-io"]
 ## Media players through MPRIS.
 media = ["dbus"]
 ## Being the notification daemon (`org.freedesktop.Notifications`).

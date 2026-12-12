@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 use zbus::zvariant::{OwnedObjectPath, Value};
 
+mod agent;
+pub use agent::{BluetoothAgent, BluetoothPrompt, BluetoothRequest};
+
 const BLUEZ: &str = "org.bluez";
 const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
@@ -52,23 +55,34 @@ pub struct Bluetooth(&'static Shared);
 
 #[derive(Debug)]
 struct Shared {
+    running: SharedSignal<bool>,
     adapters: SharedSignal<Vec<BluetoothAdapter>>,
-    devices: SharedSignal<Vec<BluetoothDevice>>,
+    devices: SharedSignal<DeviceList>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct DeviceList {
+    sorted: Vec<BluetoothDevice>,
+    index: HashMap<String, usize>,
+    paths: HashMap<String, Vec<String>>,
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
 /// Bluetooth. It starts following it the first time.
 pub fn bluetooth() -> Bluetooth {
-    Bluetooth(dbus::init_then_follow(&SHARED, follow, || {
-        Shared {
-            adapters: shared_signal(Vec::new()),
-            devices: shared_signal(Vec::new()),
-        }
+    Bluetooth(dbus::init_then_follow(&SHARED, follow, || Shared {
+        running: shared_signal(false),
+        adapters: shared_signal(Vec::new()),
+        devices: shared_signal(DeviceList::default()),
     }))
 }
 
 impl Bluetooth {
+    pub fn running(&self) -> bool {
+        self.0.running.get()
+    }
+
     /// Whether BlueZ is there with an adapter.
     pub fn available(&self) -> bool {
         self.0.adapters.with(|a| !a.is_empty())
@@ -83,9 +97,21 @@ impl Bluetooth {
         self.0.adapters.get()
     }
 
-    /// Every device the adapters know of, connected ones first, then paired ones.
+    /// Paired devices first, with connected devices first in each group.
     pub fn devices(&self) -> Vec<BluetoothDevice> {
-        self.0.devices.get()
+        self.0.devices.with(|d| d.sorted.clone())
+    }
+
+    pub fn device(&self, path: &str) -> Option<BluetoothDevice> {
+        self.0
+            .devices
+            .with(|d| d.index.get(path).map(|&i| d.sorted[i].clone()))
+    }
+
+    pub fn device_paths(&self, adapter: &str) -> Vec<String> {
+        self.0
+            .devices
+            .with(|d| d.paths.get(adapter).cloned().unwrap_or_default())
     }
 
     /// Turns the adapter on or off.
@@ -120,7 +146,94 @@ impl Bluetooth {
     }
 }
 
+/// Dropping the handle ends only this client's discovery session.
+pub struct BluetoothSearch(async_channel::Sender<()>);
+
+impl BluetoothSearch {
+    pub fn stop(self) {
+        self.0.close();
+    }
+}
+
+impl BluetoothAdapter {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn set_powered(&self, on: bool) -> Task<Result<(), ServiceError>> {
+        let path = self.path.clone();
+        dbus::run(async move {
+            let conn = dbus::system().await?;
+            dbus::set_property(&conn, BLUEZ, &path, ADAPTER, "Powered", Value::from(on)).await
+        })
+    }
+
+    /// BlueZ controls expiry even when the application exits.
+    pub fn set_visible(&self, on: bool) -> Task<Result<(), ServiceError>> {
+        let path = self.path.clone();
+        dbus::run(async move {
+            let conn = dbus::system().await?;
+            if on {
+                dbus::set_property(
+                    &conn,
+                    BLUEZ,
+                    &path,
+                    ADAPTER,
+                    "DiscoverableTimeout",
+                    Value::from(120u32),
+                )
+                .await?;
+            }
+            dbus::set_property(
+                &conn,
+                BLUEZ,
+                &path,
+                ADAPTER,
+                "Discoverable",
+                Value::from(on),
+            )
+            .await
+        })
+    }
+
+    /// The task completes when discovery ends, or if it fails to start.
+    pub fn search(&self) -> (BluetoothSearch, Task<Result<(), ServiceError>>) {
+        let path = self.path.clone();
+        let (stop, closed) = async_channel::bounded::<()>(1);
+        let task = dbus::run(async move {
+            let conn = zbus::Connection::system().await.map_err(dbus::failed)?;
+            if closed.is_closed() {
+                return Ok(());
+            }
+            // BlueZ also releases discovery if StopDiscovery fails and this connection goes away.
+            dbus::call::<_, ()>(&conn, BLUEZ, &path, ADAPTER, "StartDiscovery", &()).await?;
+            let _ = closed.recv().await;
+            dbus::call(&conn, BLUEZ, &path, ADAPTER, "StopDiscovery", &()).await
+        });
+        (BluetoothSearch(stop), task)
+    }
+}
+
 impl BluetoothDevice {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn adapter_path(&self) -> &str {
+        &self.adapter
+    }
+
+    pub fn cancel_pairing(&self) -> Task<Result<(), ServiceError>> {
+        self.call("CancelPairing")
+    }
+
+    pub fn rename(&self, name: String) -> Task<Result<(), ServiceError>> {
+        let path = self.path.clone();
+        dbus::run(async move {
+            let conn = dbus::system().await?;
+            dbus::set_property(&conn, BLUEZ, &path, DEVICE, "Alias", Value::from(name)).await
+        })
+    }
+
     fn call(&self, method: &'static str) -> Task<Result<(), ServiceError>> {
         let path = self.path.clone();
         dbus::run(async move {
@@ -138,7 +251,7 @@ impl BluetoothDevice {
         self.call("Disconnect")
     }
 
-    /// Pairs with it. Devices that ask for a code can't be paired with this yet.
+    /// Uses the agent installed on this connection, if any.
     pub fn pair(&self) -> Task<Result<(), ServiceError>> {
         self.call("Pair")
     }
@@ -215,24 +328,50 @@ fn publish(objects: &Objects) {
         .filter_map(|(path, i)| device(path, i))
         .collect();
     devices.sort_by(|a, b| {
-        (!a.connected, !a.paired, a.name.to_lowercase()).cmp(&(
-            !b.connected,
+        (!a.paired, !a.connected, a.name.to_lowercase()).cmp(&(
             !b.paired,
+            !b.connected,
             b.name.to_lowercase(),
         ))
     });
     put(&s.adapters, adapters);
-    put(&s.devices, devices);
+    let mut list = DeviceList {
+        sorted: devices,
+        ..Default::default()
+    };
+    for (index, device) in list.sorted.iter().enumerate() {
+        list.index.insert(device.path.clone(), index);
+        list.paths
+            .entry(device.adapter.clone())
+            .or_default()
+            .push(device.path.clone());
+    }
+    put(&s.devices, list);
 }
 
 async fn follow() {
     let Ok(conn) = dbus::system().await else {
         return;
     };
-    dbus::while_owned(&conn, BLUEZ, || serve(&conn), || publish(&Objects::new())).await;
+    dbus::while_owned(
+        &conn,
+        BLUEZ,
+        || serve(&conn),
+        || {
+            put(&SHARED.get().unwrap().running, false);
+            publish(&Objects::new());
+        },
+    )
+    .await;
 }
 
 async fn serve(conn: &zbus::Connection) {
+    let Ok(bus) = zbus::fdo::DBusProxy::new(conn).await else {
+        return;
+    };
+    let Ok(owner) = bus.get_name_owner(BLUEZ.try_into().unwrap()).await else {
+        return;
+    };
     // Properties change on the objects; objects come and go through the manager on "/".
     let Some(properties) = dbus::signals(conn, "/org/bluez", None).await else {
         return;
@@ -241,13 +380,25 @@ async fn serve(conn: &zbus::Connection) {
         return;
     };
     let mut signals = properties.or(managed);
-    let all: HashMap<OwnedObjectPath, HashMap<String, Props>> =
-        dbus::call(conn, BLUEZ, "/", OBJECT_MANAGER, "GetManagedObjects", &())
-            .await
-            .unwrap_or_default();
+    let Ok(all): Result<HashMap<OwnedObjectPath, HashMap<String, Props>>, _> = dbus::call(
+        conn,
+        owner.as_str(),
+        "/",
+        OBJECT_MANAGER,
+        "GetManagedObjects",
+        &(),
+    )
+    .await
+    else {
+        return;
+    };
+    put(&SHARED.get().unwrap().running, true);
     let mut objects: Objects = all.into_iter().map(|(p, i)| (p.to_string(), i)).collect();
     publish(&objects);
     while let Some(Ok(msg)) = signals.next().await {
+        if msg.header().sender().map(|s| s.as_str()) != Some(owner.as_str()) {
+            continue;
+        }
         let Some((path, interface, member)) = dbus::signal_of(&msg) else {
             continue;
         };
@@ -280,6 +431,9 @@ async fn serve(conn: &zbus::Connection) {
                 continue;
             };
             for name in removed {
+                if name == DEVICE {
+                    agent::removed(object.as_str());
+                }
                 interfaces.remove(&name);
             }
             if interfaces.is_empty() {

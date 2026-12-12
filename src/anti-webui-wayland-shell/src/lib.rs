@@ -75,13 +75,14 @@ mod workspaces;
 #[cfg(feature = "apps")]
 pub use apps::{AppAction, Application, Apps, apps, file_url, icon_path};
 #[cfg(feature = "audio")]
-pub use audio::{
-    Audio, AudioCard, AudioDevice, AudioPort, AudioProfile, AudioStream, audio,
-};
+pub use audio::{Audio, AudioCard, AudioDevice, AudioPort, AudioProfile, AudioStream, audio};
 #[cfg(feature = "battery")]
 pub use battery::{Battery, BatteryDevice, BatteryKind, BatteryState, battery};
 #[cfg(feature = "bluetooth")]
-pub use bluetooth::{Bluetooth, BluetoothAdapter, BluetoothDevice, bluetooth};
+pub use bluetooth::{
+    Bluetooth, BluetoothAdapter, BluetoothAgent, BluetoothDevice, BluetoothPrompt,
+    BluetoothRequest, BluetoothSearch, bluetooth,
+};
 pub use capture::{Capture, CaptureOptions, CaptureSource, CaptureTarget, capture, thumbnail};
 pub use clipboard::{Clipboard, clipboard};
 pub use idle::{Idle, idle};

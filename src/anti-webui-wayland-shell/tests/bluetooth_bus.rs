@@ -5,7 +5,7 @@
 
 mod common;
 
-use anti_webui_wayland_shell::bluetooth;
+use anti_webui_wayland_shell::{BluetoothAgent, BluetoothPrompt, bluetooth};
 use common::{private_bus, until};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,13 +18,62 @@ const PHONES: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
 
 type Log = Arc<Mutex<Vec<String>>>;
 
+const AGENT: &str = "/org/antiwebui/BluetoothAgent";
+const INTERFACE: &str = "org.bluez.Agent1";
+
+struct Manager(Log);
+
+#[zbus::interface(name = "org.bluez.AgentManager1")]
+impl Manager {
+    fn register_agent(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        path: OwnedObjectPath,
+        capability: String,
+    ) {
+        assert_eq!(path.as_str(), AGENT);
+        assert_eq!(capability, "KeyboardDisplay");
+        self.0
+            .lock()
+            .unwrap()
+            .push(header.sender().unwrap().to_string());
+    }
+
+    fn request_default_agent(&self, _path: OwnedObjectPath) -> zbus::fdo::Result<()> {
+        Err(zbus::fdo::Error::AccessDenied("Local agent only".into()))
+    }
+}
+
 struct Adapter {
+    timeout: u32,
+    visible: bool,
     powered: bool,
     discovering: bool,
 }
 
 #[zbus::interface(name = "org.bluez.Adapter1")]
 impl Adapter {
+    #[zbus(property)]
+    fn discoverable_timeout(&self) -> u32 {
+        self.timeout
+    }
+
+    #[zbus(property)]
+    fn set_discoverable_timeout(&mut self, timeout: u32) {
+        self.timeout = timeout;
+    }
+
+    #[zbus(property)]
+    fn discoverable(&self) -> bool {
+        self.visible
+    }
+
+    #[zbus(property)]
+    fn set_discoverable(&mut self, visible: bool) {
+        assert_eq!(self.timeout, 120);
+        self.visible = visible;
+    }
+
     #[zbus(property)]
     fn address(&self) -> String {
         "00:11:22:33:44:55".into()
@@ -77,6 +126,29 @@ struct Device {
 
 #[zbus::interface(name = "org.bluez.Device1")]
 impl Device {
+    async fn pair(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let destination = header.sender().unwrap();
+        assert_eq!(
+            self.log.lock().unwrap().last().unwrap(),
+            destination.as_str()
+        );
+        let reply = conn
+            .call_method(
+                Some(destination.as_str()),
+                AGENT,
+                Some(INTERFACE),
+                "RequestPasskey",
+                &(OwnedObjectPath::try_from(PHONES).unwrap(),),
+            )
+            .await?;
+        assert_eq!(reply.body().deserialize::<u32>().unwrap(), 1234);
+        Ok(())
+    }
+
     #[zbus(property)]
     fn address(&self) -> String {
         "AA:BB:CC:DD:EE:FF".into()
@@ -146,9 +218,13 @@ fn bluez(log: &Log) -> zbus::Connection {
             .unwrap()
             .serve_at("/", zbus::fdo::ObjectManager)
             .unwrap()
+            .serve_at("/org/bluez", Manager(log.clone()))
+            .unwrap()
             .serve_at(
                 HCI0,
                 Adapter {
+                    timeout: 0,
+                    visible: false,
                     powered: true,
                     discovering: false,
                 },
@@ -215,6 +291,57 @@ fn bluez_is_read_followed_and_told() {
     assert_eq!(wait(phone.connect()), Ok(()));
     until("connected", || bt.devices()[0].connected);
     assert_eq!(log.lock().unwrap().as_slice(), ["connect"]);
+    assert_eq!(wait(bt.set_discovering(false)), Ok(()));
+    assert_eq!(wait(adapter.set_powered(true)), Ok(()));
+    assert_eq!(wait(adapter.set_visible(true)), Ok(()));
+    until("visible", || bt.adapter().unwrap().discoverable);
+    let (search, result) = adapter.search();
+    until("search", || bt.adapter().unwrap().discovering);
+    drop(search);
+    assert_eq!(wait(result), Ok(()));
+    until("search stopped", || !bt.adapter().unwrap().discovering);
+
+    bt.install_agent();
+    until("local registration", || {
+        matches!(bt.agent(), BluetoothAgent::Local(_))
+    });
+    let pairing = phone.pair();
+    until("the passkey prompt", || bt.request().is_some());
+    let request = bt.request().unwrap();
+    assert!(matches!(request.prompt, BluetoothPrompt::Passkey));
+    assert!(!request.prompt.valid_answer("+1234"));
+    assert!(!request.prompt.valid_answer("1234567"));
+    request.answer("001234".into());
+    assert_eq!(wait(pairing), Ok(()));
+    assert!(bt.request().is_none());
+    assert!(!bt.devices()[0].trusted);
+
+    let destination = log.lock().unwrap().last().unwrap().clone();
+    let display = |connection: &zbus::Connection| {
+        zbus::block_on(connection.call_method(
+            Some(destination.as_str()),
+            AGENT,
+            Some(INTERFACE),
+            "DisplayPasskey",
+            &(OwnedObjectPath::try_from(PHONES).unwrap(), 42u32, 2u16),
+        ))
+    };
+    assert!(display(&common::connect(None)).is_err());
+    display(&fake).unwrap();
+    request.reject();
+    assert!(matches!(
+        bt.request().unwrap().prompt,
+        BluetoothPrompt::DisplayPasskey(42, 2)
+    ));
+    zbus::block_on(fake.call_method(
+        Some(destination.as_str()),
+        AGENT,
+        Some(INTERFACE),
+        "Cancel",
+        &(),
+    ))
+    .unwrap();
+    assert!(bt.request().is_none());
     assert_eq!(wait(phone.set_trusted(true)), Ok(()));
     until("trusted", || bt.devices()[0].trusted);
 
@@ -228,10 +355,12 @@ fn bluez_is_read_followed_and_told() {
 
     // BlueZ going and coming back is followed.
     drop(fake);
-    until("BlueZ to go", || !bt.available());
+    until("BlueZ to go", || {
+        !bt.available() && bt.agent() == BluetoothAgent::Offline
+    });
     let _again = bluez(&log);
     until("BlueZ to come back", || {
-        bt.available() && bt.devices().len() == 1
+        bt.available() && bt.devices().len() == 1 && matches!(bt.agent(), BluetoothAgent::Local(_))
     });
 }
 
