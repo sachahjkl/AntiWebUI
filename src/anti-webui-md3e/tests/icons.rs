@@ -256,10 +256,12 @@ fn fill_can_animate() {
         let coords = glyph_runs(&scene)[0].1.clone();
         coords.first().copied().unwrap_or(0)
     };
-    let start = Instant::now();
-    assert_eq!(fill(&mut ui, start), 0);
+    assert_eq!(fill(&mut ui, Instant::now()), 0);
     filled.set(true);
     ui.update();
+    // A transition starts when `update` gets to it, by the clock: what comes before it, however
+    // little, would have it end after `later(100)` on a busy machine.
+    let start = Instant::now();
     assert_eq!(fill(&mut ui, start), 0);
     let later = |ms| start + Duration::from_millis(ms);
     ui.animate(later(50));

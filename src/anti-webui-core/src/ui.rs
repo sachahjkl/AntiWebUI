@@ -88,6 +88,10 @@ pub struct Ui {
     /// [`Ui::close`] let the window go.
     closed: bool,
     pub(crate) pointer: Option<PointF>,
+    /// The pointer hasn't moved since it came in or since a key was typed: nothing more is taken
+    /// as hovered. What comes under it then got there itself, by coming up or moving under it,
+    /// and isn't being pointed at; what was hovered stays while it is still under it.
+    pointer_still: bool,
     pub(crate) modifiers: Modifiers,
     pub(crate) press: Option<Press>,
     /// What is being dragged.
@@ -225,6 +229,7 @@ impl Ui {
             window,
             closed: false,
             pointer: None,
+            pointer_still: false,
             modifiers: Modifiers::default(),
             press: None,
             drag: None,
@@ -823,6 +828,7 @@ impl Ui {
             && matches!(
                 event,
                 WindowEvent::PointerMoved { .. }
+                    | WindowEvent::PointerEntered { .. }
                     | WindowEvent::PointerButton { .. }
                     | WindowEvent::Scroll { .. }
                     | WindowEvent::Pinch { .. }
@@ -846,7 +852,27 @@ impl Ui {
                 }) {
                     self.end_scroll_gesture();
                 }
+                // A move to where it already is isn't one.
+                if self.pointer != Some(position) {
+                    self.pointer_still = false;
+                }
                 self.pointer_moved(position);
+            }
+            WindowEvent::PointerEntered {
+                position,
+                modifiers,
+            } => {
+                self.modifiers = modifiers;
+                if self.press.is_some() || self.drag.is_some() {
+                    // Held, it is being moved.
+                    self.pointer_still = false;
+                    self.pointer_moved(position);
+                } else {
+                    self.pointer_still = true;
+                    self.pointer = Some(position);
+                    self.ensure_layout();
+                    self.update_hover(position);
+                }
             }
             WindowEvent::PointerLeft => {
                 self.end_scroll_gesture();
@@ -865,6 +891,7 @@ impl Ui {
                 self.modifiers = modifiers;
                 self.pointer = Some(position);
                 if pressed {
+                    self.pointer_still = false;
                     self.end_scroll_gesture();
                     self.pointer_down(position, button, time);
                 } else {
@@ -881,6 +908,7 @@ impl Ui {
                 time,
             } => {
                 self.modifiers = modifiers;
+                self.pointer_still = false;
                 self.scroll(position, delta_x, delta_y, source, phase, time);
             }
             WindowEvent::Pinch {
@@ -896,6 +924,7 @@ impl Ui {
                 self.modifiers = key.modifiers;
                 if key.pressed {
                     self.end_scroll_gesture();
+                    self.typed(&key);
                 }
                 self.key(key);
             }
@@ -982,11 +1011,37 @@ impl Ui {
         })
     }
 
+    /// A key typed, or one that moves through what is shown, is the keyboard being used: the
+    /// pointer goes still, so that what comes under it as the keys change what is shown doesn't
+    /// take over from what the keys chose. Modifiers alone and shortcuts are not that.
+    fn typed(&mut self, key: &KeyEvent) {
+        let modifier = matches!(
+            key.key,
+            Key::Named(
+                NamedKey::Shift
+                    | NamedKey::Control
+                    | NamedKey::Alt
+                    | NamedKey::Super
+                    | NamedKey::CapsLock
+            )
+        );
+        let shortcut = key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo;
+        if modifier || shortcut || self.press.is_some() || self.drag.is_some() {
+            return;
+        }
+        self.pointer_still = true;
+    }
+
     pub(crate) fn update_hover(&mut self, p: PointF) {
         let target = self.hit_test(p);
         let chain = target
             .map(|t| with_doc(|d| d.ancestors(t)))
             .unwrap_or_default();
+        let chain = if self.pointer_still && with_doc(|d| d.state.hovered != chain) {
+            Vec::new()
+        } else {
+            chain
+        };
         self.set_hovered(chain);
         let cursor = with_doc(|d| {
             crate::text::rich::hover_span(d, target, p).unwrap_or_else(|| cursor_for(d, target))

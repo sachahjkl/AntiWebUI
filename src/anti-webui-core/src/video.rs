@@ -562,7 +562,11 @@ pub fn show_frame(doc: &mut Document, id: NodeId, frame: Option<Arc<VideoFrame>>
     }
     let natural = frame.as_ref().map(|f| {
         let (w, h) = (f.size.0 as f32, f.size.1 as f32);
-        if f.rotation % 180 == 0 { (w, h) } else { (h, w) }
+        if f.rotation % 180 == 0 {
+            (w, h)
+        } else {
+            (h, w)
+        }
     });
     let resized = natural.is_some() && data.natural != natural;
     if resized {

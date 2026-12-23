@@ -111,6 +111,14 @@ static HEADLESS: std::sync::OnceLock<
     Result<(wgpu::Instance, wgpu::Adapter), wgpu::RequestAdapterError>,
 > = std::sync::OnceLock::new();
 
+/// The one device of everything headless on GL. There the devices of an adapter share its context,
+/// in which wgpu binds a device's vertex array once, when the device is made, and deletes it when
+/// the device goes: a test that ends unbinds what the others draw with, and their draws do nothing
+/// until another device is made. A window has an instance, and so a context, of its own.
+static HEADLESS_GL_DEVICE: std::sync::OnceLock<
+    Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError>,
+> = std::sync::OnceLock::new();
+
 /// What is good to have for video frames of more than 8 bits, if it is there.
 pub(crate) fn video_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
@@ -325,7 +333,8 @@ impl Gpu {
         self.configure_window(surface, window, width, height)
     }
 
-    /// Creates a GPU context without a window, for offscreen rendering.
+    /// Creates a GPU context without a window, for offscreen rendering. On GL, they all have the
+    /// same device (see `HEADLESS_GL_DEVICE`).
     pub fn headless() -> Result<Gpu, GpuError> {
         let (instance, adapter) = HEADLESS
             .get_or_init(|| {
@@ -339,10 +348,17 @@ impl Gpu {
             })
             .clone()
             .map_err(GpuError::Adapter)?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: video_features(&adapter),
-            ..Default::default()
-        }))
+        let open = || {
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: video_features(&adapter),
+                ..Default::default()
+            }))
+        };
+        let (device, queue) = if adapter.get_info().backend == wgpu::Backend::Gl {
+            HEADLESS_GL_DEVICE.get_or_init(open).clone()
+        } else {
+            open()
+        }
         .map_err(GpuError::Device)?;
         Ok(Gpu {
             instance,

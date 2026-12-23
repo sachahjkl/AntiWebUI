@@ -871,7 +871,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.pointer_pos = (surface_x, surface_y);
                 state.apply_cursor();
                 let position = state.physical(surface_x, surface_y);
-                state.events.push(WindowEvent::PointerMoved {
+                state.events.push(WindowEvent::PointerEntered {
                     position,
                     modifiers,
                 });

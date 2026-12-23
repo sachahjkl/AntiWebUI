@@ -154,14 +154,43 @@ fn notifications_are_kept_shown_and_answered() {
     });
     assert!(server.notifications().is_empty() && server.popups().is_empty());
 
-    // One that expires leaves the screen but stays kept.
-    let second = notify(&client, 0, "Soon gone", "", &[], HashMap::new(), 150);
+    // One that expires leaves the screen but stays kept, and still the program's: it isn't told
+    // it closed, so clicking it in the list later reaches the program.
+    let second = notify(
+        &client,
+        0,
+        "Soon gone",
+        "",
+        &["default", "Open"],
+        HashMap::new(),
+        150,
+    );
     until("it to show", || server.popups().len() == 1);
     until("it to expire", || server.popups().is_empty());
-    until("the expiry", || {
-        heard_has(("NotificationClosed", second, "1"))
-    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !heard_has(("NotificationClosed", second, "1")),
+        "a kept one is not closed when it expires"
+    );
     assert_eq!(server.notifications()[0].id, second);
+    server.notifications()[0].invoke("default");
+    until("the action from the list", || {
+        heard_has(("ActionInvoked", second, "default"))
+    });
+    until("the close after it", || {
+        heard_has(("NotificationClosed", second, "2"))
+    });
+    assert!(server.notifications().is_empty());
+
+    // A transient one goes when it expires, and is closed as expired.
+    let mut transient = HashMap::new();
+    transient.insert("transient", Value::from(true));
+    let fleeting = notify(&client, 0, "Fleeting", "", &[], transient, 150);
+    until("it to show", || server.popups().len() == 1);
+    until("its expiry", || {
+        heard_has(("NotificationClosed", fleeting, "1"))
+    });
+    assert!(server.notifications().is_empty());
 
     // Replacing one keeps its id, and the old one's time doesn't count any more.
     let third = notify(&client, 0, "Short", "", &[], HashMap::new(), 200);
@@ -174,7 +203,7 @@ fn notifications_are_kept_shown_and_answered() {
     });
     std::thread::sleep(Duration::from_millis(400));
     assert!(server.popups().iter().any(|n| n.id == third));
-    assert_eq!(server.notifications().len(), 2);
+    assert_eq!(server.notifications().len(), 1);
 
     // The program closes it itself.
     zbus::block_on(async {
@@ -194,7 +223,7 @@ fn notifications_are_kept_shown_and_answered() {
     let mut critical = HashMap::new();
     critical.insert("urgency", Value::from(2u8));
     let loud = notify(&client, 0, "Loud", "", &[], critical, -1);
-    until("both", || server.notifications().len() == 3);
+    until("both", || server.notifications().len() == 2);
     let popups: Vec<u32> = server.popups().iter().map(|n| n.id).collect();
     assert_eq!(popups, [loud]);
     assert_eq!(server.notifications()[0].expires, None, "critical stays");

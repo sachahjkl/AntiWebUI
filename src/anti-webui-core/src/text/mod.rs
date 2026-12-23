@@ -22,7 +22,7 @@ use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamilyName, FontVariation, FontVariations,
     Layout, LayoutContext, PositionedLayoutItem, StyleProperty, TextWrapMode,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -661,6 +661,8 @@ pub struct TextLayout {
     aligned: Option<(i32, TextAlign)>,
     /// The width and alignment chosen by the last layout pass (what gets painted).
     final_break: Option<(i32, TextAlign)>,
+    /// [`TextLayout::ink_bounds`] of the lines as they are broken now.
+    ink: Cell<Option<RectI>>,
 }
 
 impl TextLayout {
@@ -861,6 +863,7 @@ impl TextLayout {
         self.broken_at = None;
         self.aligned = None;
         self.final_break = None;
+        self.ink.set(None);
         true
     }
 
@@ -879,6 +882,7 @@ impl TextLayout {
             .break_all_lines(max_width.map(|w| w.max(0) as f32));
         self.broken_at = Some(max_width);
         self.aligned = None;
+        self.ink.set(None);
     }
 
     pub fn align(&mut self, width: i32, align: TextAlign) {
@@ -899,6 +903,7 @@ impl TextLayout {
         }
         self.layout.align(alignment, AlignmentOptions::default());
         self.aligned = Some((width, align));
+        self.ink.set(None);
     }
 
     /// Breaks and aligns for painting, and remembers it for [`TextLayout::restore_final`].
@@ -914,6 +919,48 @@ impl TextLayout {
             self.break_lines(Some(w));
             self.align(w, a);
         }
+    }
+
+    /// Where the letters can paint, from the layout's origin and without strokes or shadows: what
+    /// damage tracking takes their runs to reach (see `damage::letters_bounds`). A font's box can
+    /// reach well past a font size from its line, so this is what culling keeps, not the lines.
+    pub fn ink_bounds(&self) -> RectI {
+        if let Some(bounds) = self.ink.get() {
+            return bounds;
+        }
+        let mut out: Option<RectI> = None;
+        for line in self.layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                // Painted at `round(origin.y + g.y)`, which is within a pixel of this.
+                let origins = glyph_run
+                    .positioned_glyphs()
+                    .map(|g| (g.x, g.y.round()))
+                    .fold(None, |span, (x, y)| {
+                        Some(span.map_or([x, x, y, y], |s| crate::damage::spread_to(s, x, y)))
+                    });
+                let Some(origins) = origins else {
+                    continue;
+                };
+                let run = glyph_run.run();
+                let synthesis = run.synthesis();
+                let bounds = crate::damage::letters_bounds(
+                    origins,
+                    run.font(),
+                    run.font_size(),
+                    synthesis.embolden(),
+                    synthesis.skew(),
+                    0.0,
+                )
+                .outset(1);
+                out = Some(out.map_or(bounds, |o| o.union(&bounds)));
+            }
+        }
+        let bounds = out.unwrap_or_default();
+        self.ink.set(Some(bounds));
+        bounds
     }
 
     /// The size of the broken layout, rounded up to whole pixels.

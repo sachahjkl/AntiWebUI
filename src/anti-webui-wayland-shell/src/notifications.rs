@@ -293,6 +293,9 @@ impl Inner {
         self.emit_closed(id, why);
     }
 
+    /// Its time is up: it leaves the screen. One that is kept is not closed: the program would
+    /// forget it on hearing so, and clicking it in the list later would do nothing. The program
+    /// hears when it is dismissed. Only a transient one, which goes, is closed as expired.
     fn timed_out(&self, id: u32) {
         self.popups.update(|p| p.retain(|n| *n != id));
         let transient = self
@@ -300,8 +303,8 @@ impl Inner {
             .with_untracked(|l| l.iter().any(|n| n.id == id && n.transient));
         if transient {
             self.list.update(|l| l.retain(|n| n.id != id));
+            self.emit_closed(id, Closed::Expired);
         }
-        self.emit_closed(id, Closed::Expired);
     }
 
     fn invoke(&self, id: u32, key: &str, resident: bool) {

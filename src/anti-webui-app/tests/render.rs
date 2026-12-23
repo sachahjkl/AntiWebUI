@@ -1704,3 +1704,34 @@ fn rows_that_move_are_shown_where_they_were_and_repaint_the_same_in_parts_as_at_
         "drawn directly once it arrived"
     );
 }
+
+/// Each headless GPU draws whatever the others do. On GL they share the adapter's context, where
+/// the last device made used to leave its vertex array bound, and delete it as it went: what was
+/// still drawing after that drew nothing.
+#[test]
+fn a_headless_gpu_still_draws_once_one_made_after_it_is_gone() {
+    use anti_webui_core::geometry::RectI;
+    use anti_webui_core::scene::{Clip, Primitive, Quad, Scene};
+    use anti_webui_wgpu::{Gpu, Renderer, wgpu};
+    let Ok(gpu) = Gpu::headless() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    drop(Gpu::headless());
+    let scene = Scene {
+        width: 40,
+        height: 40,
+        clear: Color::WHITE,
+        primitives: vec![Primitive::Quad(Quad {
+            rect: RectI::new(10, 10, 20, 20),
+            background: rgb(0xff0000),
+            border_widths: [0; 4],
+            border_color: Color::TRANSPARENT,
+            radii: [0.0; 4],
+            clip: Clip::NONE,
+        })],
+        chunks: Vec::new(),
+    };
+    let p = gpu.render_to_rgba(&mut renderer, &scene);
+    assert_eq!(px(&p, 40, 20, 20), [255, 0, 0, 255]);
+}

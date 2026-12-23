@@ -289,22 +289,45 @@ fn glyph_run_bounds(run: &GlyphRun) -> RectI {
     let Some(first) = run.glyphs.first() else {
         return RectI::default();
     };
-    let (mut x0, mut x1, mut y0, mut y1) = (first.x, first.x, first.y, first.y);
+    let mut origins = [first.x, first.x, first.y, first.y];
     for g in &run.glyphs[1..] {
-        x0 = x0.min(g.x);
-        x1 = x1.max(g.x);
-        y0 = y0.min(g.y);
-        y1 = y1.max(g.y);
+        origins = spread_to(origins, g.x, g.y);
     }
-    let [ex0, ey0, ex1, ey1] = font_extents(&run.font).map(|e| e * run.size);
+    letters_bounds(
+        origins,
+        &run.font,
+        run.size,
+        run.embolden,
+        run.skew,
+        run.stroke,
+    )
+}
+
+/// `[x0, x1, y0, y1]` taking in a glyph origin at (`x`, `y`) as well.
+pub(crate) fn spread_to([x0, x1, y0, y1]: [f32; 4], x: f32, y: f32) -> [f32; 4] {
+    [x0.min(x), x1.max(x), y0.min(y), y1.max(y)]
+}
+
+/// Where letters of `font` at `size` can paint, with their origins in `[x0, x1, y0, y1]`: what
+/// [`primitive_bounds`] takes a run of them to reach before its clip, and so what culling has to
+/// keep too.
+pub(crate) fn letters_bounds(
+    [x0, x1, y0, y1]: [f32; 4],
+    font: &FontData,
+    size: f32,
+    embolden: bool,
+    skew: Option<f32>,
+    stroke: f32,
+) -> RectI {
+    let [ex0, ey0, ex1, ey1] = font_extents(font).map(|e| e * size);
     // Rasterization snaps outward by a pixel and positions in quarter pixels.
     let mut pad = 2.0;
-    if run.embolden {
-        pad += run.size / 24.0 + 1.0;
+    if embolden {
+        pad += size / 24.0 + 1.0;
     }
     // Half of a stroke is outside the letters.
-    pad += run.stroke.max(0.0) / 2.0;
-    if let Some(skew) = run.skew {
+    pad += stroke.max(0.0) / 2.0;
+    if let Some(skew) = skew {
         pad += skew.to_radians().tan().abs() * ey1.max(-ey0);
     }
     let left = (x0 + ex0 - pad).floor() as i32;

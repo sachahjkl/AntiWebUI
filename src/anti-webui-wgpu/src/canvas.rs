@@ -14,8 +14,8 @@ use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What draws a [`gpu_canvas`].
 pub trait GpuPaint: 'static {
@@ -241,7 +241,11 @@ impl Portables {
             if let Some(e) = &error {
                 tell(&mut kept.told, "couldn't be made", e);
             }
-            kept.made = Some((paint.kind(), device.clone(), error.is_none().then_some(painter)));
+            kept.made = Some((
+                paint.kind(),
+                device.clone(),
+                error.is_none().then_some(painter),
+            ));
         }
         let Some((_, _, Some(painter))) = kept.made.as_mut() else {
             return false;

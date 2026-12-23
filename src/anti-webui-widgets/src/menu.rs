@@ -154,8 +154,16 @@ impl MenuOptions {
     /// takes the pointer, as a menu does. `PopupKind::Bubble` draws it inside the window, without
     /// a grab: for a window that takes the presses around it itself, such as a full-screen layer
     /// opened for the menu, which never had a press of its own to grab with.
+    ///
+    /// A bubble isn't closed by pressing outside of it, which is the window's to deal with, as
+    /// is that such a press takes the focus, and with it the keys, away from the menu. Choosing a
+    /// row, Escape and Tab call `on_dismiss` as they do for a grabbing menu. A menu has rows to
+    /// press, so `PopupKind::Tooltip`, which lets the input through, is taken as a bubble.
     pub fn kind(mut self, kind: PopupKind) -> Self {
-        self.kind = kind;
+        self.kind = match kind {
+            PopupKind::Tooltip => PopupKind::Bubble,
+            kind => kind,
+        };
         self
     }
 }
@@ -215,7 +223,13 @@ pub struct MenuState {
 }
 
 impl MenuState {
-    fn new(open: Memo<bool>, close: Rc<dyn Fn()>, close_all: Rc<dyn Fn()>, is_sub: bool) -> Self {
+    fn new(
+        open: Memo<bool>,
+        close: Rc<dyn Fn()>,
+        close_all: Rc<dyn Fn()>,
+        is_sub: bool,
+        kind: PopupKind,
+    ) -> Self {
         Self {
             open,
             close: signal(close),
@@ -228,7 +242,7 @@ impl MenuState {
             refs: signal(Vec::new()),
             timer: signal(None),
             is_sub,
-            kind: PopupKind::Menu,
+            kind,
         }
     }
 
@@ -317,11 +331,8 @@ impl MenuState {
             Rc::new(move || parent.sub_open.set(None)),
             parent.close_all.get_untracked(),
             true,
+            parent.kind,
         );
-        let child = MenuState {
-            kind: parent.kind,
-            ..child
-        };
         let options = MenuOptions::new()
             .placement(Placement::RightStart)
             .anchor(anchor)
@@ -473,6 +484,13 @@ impl MenuState {
                 self.close_all();
                 return;
             }
+            // The core closes the grabbing menus on Escape, the topmost first, and knows nothing
+            // of the others: a submenu goes back to its menu, as there.
+            Key::Named(NamedKey::Escape) if self.kind != PopupKind::Menu => {
+                e.prevent_default();
+                self.close();
+                return;
+            }
             _ => return,
         };
         e.prevent_default();
@@ -561,7 +579,8 @@ where
 /// builds the menu each time it opens: a box that gets the focus and the keys, with rows made with
 /// [`MenuState::item`] and [`MenuState::submenu`]. It hangs as `options` say, from what it is a
 /// child of unless they say otherwise, while `open` says so. Choosing a row, pressing outside of it,
-/// Escape and Tab call `on_dismiss`, which is the place to change `open`.
+/// Escape and Tab call `on_dismiss`, which is the place to change `open`; pressing outside doesn't
+/// for a menu that isn't a `PopupKind::Menu` ([`MenuOptions::kind`]).
 pub fn menu_with<F>(
     open: impl Fn() -> bool + 'static,
     on_dismiss: impl Fn() + 'static,
@@ -572,11 +591,7 @@ where
     F: Fn() -> Div + 'static,
 {
     let dismiss: Rc<dyn Fn()> = Rc::new(on_dismiss);
-    let state = MenuState::new(memo(open), dismiss.clone(), dismiss, false);
-    let state = MenuState {
-        kind: options.kind,
-        ..state
-    };
+    let state = MenuState::new(memo(open), dismiss.clone(), dismiss, false, options.kind);
     build(state, options, setup)
 }
 

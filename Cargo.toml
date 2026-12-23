@@ -114,3 +114,13 @@ wgpu-core-deps-windows-linux-android = { git = "https://github.com/bea4dev/wgpu"
 wgpu-hal = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
 wgpu-naga-bridge = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
 wgpu-types = { git = "https://github.com/bea4dev/wgpu", branch = "adapter-filter" }
+
+# fontique keeping what font queries found from one query to the next, instead of finding the same
+# fonts again for every piece of text: about 40 % of the UI thread when a grid scrolls fast (see
+# "速い慣性で何に時間を使っているか" in anti-web-grid's `docs/design/02-ui.md`). Branch `query-reuse`
+# of the fork, made from v0.12.0; Cargo.lock pins the commit. All four crates of the repository,
+# or `parlance` comes twice and its types don't match.
+parley = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }
+fontique = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }
+parlance = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }
+parley_engine = { git = "https://github.com/bea4dev/parley", branch = "query-reuse" }

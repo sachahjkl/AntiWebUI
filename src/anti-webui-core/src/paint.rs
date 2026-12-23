@@ -171,8 +171,16 @@ fn lifted_from(doc: &Document, id: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
     };
     let inside = |n: &NodeId| *n != id && doc.is_ancestor(id, *n);
     (
-        list.nodes[..list.negative].iter().copied().filter(inside).collect(),
-        list.nodes[list.negative..].iter().copied().filter(inside).collect(),
+        list.nodes[..list.negative]
+            .iter()
+            .copied()
+            .filter(inside)
+            .collect(),
+        list.nodes[list.negative..]
+            .iter()
+            .copied()
+            .filter(inside)
+            .collect(),
     )
 }
 

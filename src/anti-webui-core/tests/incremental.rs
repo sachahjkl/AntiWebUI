@@ -814,6 +814,56 @@ fn culling_keeps_what_sticks_out() {
     }
 }
 
+/// Roboto Flex, but with the box of all its glyphs (`head.yMax`) three ems above the baseline, as
+/// the box of a font with stacked accents can be: far past its lines, which stay as they were.
+fn font_reaching_far_above_its_lines() -> Vec<u8> {
+    let mut font = include_bytes!("../../anti-webui-md3e/fonts/RobotoFlex.ttf").to_vec();
+    let at = |o: usize| u32::from_be_bytes(font[o..o + 4].try_into().unwrap()) as usize;
+    let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+    let head = (0..tables)
+        .map(|i| 12 + 16 * i)
+        .find(|&r| &font[r..r + 4] == b"head")
+        .map(|r| at(r + 8))
+        .expect("a head table");
+    let em = u16::from_be_bytes([font[head + 18], font[head + 19]]);
+    font[head + 42..head + 44].copy_from_slice(&(em as i16 * 3).to_be_bytes());
+    font
+}
+
+/// What a font's box says its letters may reach is kept, though it is past their lines by more
+/// than a font size: here a text below the window, whose letters may reach into it.
+#[test]
+fn culling_keeps_letters_as_far_as_their_font_reaches() {
+    register_font_as(font_reaching_far_above_its_lines(), "Reaching Far Up").unwrap();
+    let mut ui = Ui::new(|| {
+        div()
+            .flex()
+            .flex_col()
+            // More than a font size below the window, and less than the font's box reaches.
+            .child(div().h(130.0))
+            .child(
+                text("under the view")
+                    .font_family("Reaching Far Up")
+                    .text_size(20.0),
+            )
+    });
+    ui.handle_event(WindowEvent::Resized {
+        size: SizeI::new(300, 100),
+        scale: Scale(120),
+    });
+    ui.update();
+    let now = Instant::now();
+    let all = paint_all(now);
+    let screen = RectI::new(0, 0, 300, 100);
+    assert!(
+        in_view(&all.primitives, screen)
+            .iter()
+            .any(|p| matches!(p, Primitive::Glyphs(_))),
+        "the letters may reach into the window"
+    );
+    assert_same_in_view(&all, &ui.paint(now), "letters below the window");
+}
+
 /// Layout places a fragment's children directly, so they can move while the fragment itself stays
 /// exactly where it was.
 #[test]

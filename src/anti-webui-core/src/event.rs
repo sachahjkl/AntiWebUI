@@ -270,6 +270,13 @@ pub enum WindowEvent {
         position: PointF,
         modifiers: Modifiers,
     },
+    /// The pointer is at `position` now without having moved there: the window came up under
+    /// it, or it crossed in, which moves come after. What is under it isn't hovered until it
+    /// moves, so that what comes up under a still pointer doesn't light up.
+    PointerEntered {
+        position: PointF,
+        modifiers: Modifiers,
+    },
     PointerLeft,
     PointerButton {
         position: PointF,

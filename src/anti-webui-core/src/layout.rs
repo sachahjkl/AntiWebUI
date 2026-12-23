@@ -866,13 +866,34 @@ fn own_bounds(node: &Node, scale: Scale) -> RectI {
         return RectI::default();
     }
     if let NodeKind::Text(t) = &node.kind {
-        // Glyphs can stick out of the line box, by less than a font size in practice.
+        let c = &node.computed;
         let size = t.layout.size();
         let text = RectI::new(node.abs.x, node.abs.y, size.width, size.height);
-        return node
-            .abs
-            .union(&text)
-            .outset(scale.px(node.computed.font_size).max(1));
+        // Lines, their decorations and the caret stay within a font size of the line box.
+        let mut bounds = node.abs.union(&text).outset(scale.px(c.font_size).max(1));
+        // The letters reach as far as damage tracking takes them to, which can be further.
+        let mut letters = t.layout.ink_bounds();
+        if letters.is_empty() {
+            return bounds;
+        }
+        letters = letters.translate(node.abs.x, node.abs.y);
+        let stroke = c.text_strokes.iter().map(|s| s.width).fold(0.0, f32::max);
+        if stroke > 0.0 {
+            letters = letters.outset((stroke * scale.as_f32() / 2.0).ceil() as i32 + 1);
+        }
+        bounds = bounds.union(&letters);
+        for s in c.text_shadows.iter() {
+            let (dx, dy) = (s.offset_x * scale.as_f32(), s.offset_y * scale.as_f32());
+            // The shift isn't snapped: a pixel either way, and the blur's reach around it.
+            let reach = 1 + crate::shader::Image::content()
+                .blur(s.blur.max(0.0))
+                .reach_px(scale.as_f32());
+            let shadow = letters
+                .translate(dx.round() as i32, dy.round() as i32)
+                .outset(reach);
+            bounds = bounds.union(&shadow);
+        }
+        return bounds;
     }
     let c = &node.computed;
     let mut bounds = node.abs;
@@ -1549,7 +1570,9 @@ impl Engine<'_> {
                 // What is laid over the picture has no say in the size of the box. It is laid out
                 // as the box's `display` says, as in CSS.
                 match self.doc.nodes[id].computed.display {
-                    Display::Flex => self.flex(id, Some(inner.0), Some(inner.1), Some(inner.0), true),
+                    Display::Flex => {
+                        self.flex(id, Some(inner.0), Some(inner.1), Some(inner.0), true)
+                    }
                     _ => self.block(id, Some(inner.0), Some(inner.1), Some(inner.0), true),
                 };
                 let size = SizeI::new(w, h);
