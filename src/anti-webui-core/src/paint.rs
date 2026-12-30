@@ -9,9 +9,11 @@ use crate::scene::{
     BackdropDraw, CanvasDraw, ChunkKey, Clip, Glyph, GlyphRun, ImageDraw, Layer, LayerFilter,
     Primitive, Quad, Scene, ShaderDraw, Shadow, VideoDraw,
 };
+use crate::scrollbar::Thumb;
 use crate::shader::{Image, ShaderPaint};
 use crate::text::selection::{node_range, selectable_text_nodes};
 use crate::text::{Brush, TextLayout};
+use crate::time::{Duration, Instant};
 use crate::tree::{Document, LayerMemo, Node, NodeId, NodeKind, popup_id};
 use anti_webui_style::{
     BackgroundRepeat, BackgroundSize, Color, ComputedStyle, ImageRendering, Length, ObjectFit,
@@ -21,12 +23,8 @@ use parley::PositionedLayoutItem;
 use slotmap::{Key, KeyData};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 pub const CARET_BLINK: Duration = Duration::from_millis(530);
-
-/// Width of scrollbar thumbs in logical pixels.
-const SCROLLBAR_WIDTH: f32 = 6.0;
 
 /// A frame: what to show in the window and in each popup on the screen.
 #[derive(Debug, Default)]
@@ -1751,48 +1749,18 @@ impl Painter<'_> {
         let clip = node.clip_shape();
         let c = &node.computed;
         let scale = self.doc.scale;
-        let pad = node.padding_abs();
-        let thickness = scale.px_min1(SCROLLBAR_WIDTH);
-        let inset = scale.px(2.0);
         let color = fade(c.scrollbar_color, opacity);
-        if c.overflow_y == Overflow::Scroll
-            && node.content_size.height > pad.height
-            && pad.height > 0
-        {
-            let track = pad.height - inset * 2;
-            let thumb =
-                ((track as i64 * pad.height as i64) / node.content_size.height as i64) as i32;
-            let thumb = thumb.max(scale.px(24.0)).min(track);
-            let max_scroll = node.content_size.height - pad.height;
-            let y = pad.y
-                + inset
-                + ((track - thumb) as i64 * node.scroll.y as i64 / max_scroll.max(1) as i64) as i32;
-            let rect = RectI::new(pad.right() - thickness - inset, y, thickness, thumb);
+        for vertical in [true, false] {
+            let Some(thumb) = Thumb::of(node, vertical, scale) else {
+                continue;
+            };
+            let rect = thumb.rect;
             self.scene.primitives.push(Primitive::Quad(Quad {
                 rect,
                 background: color,
                 border_widths: [0; 4],
                 border_color: Color::TRANSPARENT,
-                radii: [thickness as f32 / 2.0; 4],
-                clip,
-            }));
-        }
-        if c.overflow_x == Overflow::Scroll && node.content_size.width > pad.width && pad.width > 0
-        {
-            let track = pad.width - inset * 2;
-            let thumb = ((track as i64 * pad.width as i64) / node.content_size.width as i64) as i32;
-            let thumb = thumb.max(scale.px(24.0)).min(track);
-            let max_scroll = node.content_size.width - pad.width;
-            let x = pad.x
-                + inset
-                + ((track - thumb) as i64 * node.scroll.x as i64 / max_scroll.max(1) as i64) as i32;
-            let rect = RectI::new(x, pad.bottom() - thickness - inset, thumb, thickness);
-            self.scene.primitives.push(Primitive::Quad(Quad {
-                rect,
-                background: color,
-                border_widths: [0; 4],
-                border_color: Color::TRANSPARENT,
-                radii: [thickness as f32 / 2.0; 4],
+                radii: [rect.width.min(rect.height) as f32 / 2.0; 4],
                 clip,
             }));
         }
@@ -2180,6 +2148,9 @@ impl<F: Fn(Brush) -> (Color, bool, bool)> Lettering<'_, F> {
                 let synthesis = run.synthesis();
                 let glyphs: Vec<Glyph> = glyph_run
                     .positioned_glyphs()
+                    // Nothing shows for letters whose font is on its way, rather than the box for
+                    // letters that no font has.
+                    .filter(|g| g.id != 0 || !self.layout.waits_for_fonts())
                     .map(|g| Glyph {
                         id: g.id,
                         x: ox + g.x,

@@ -163,9 +163,12 @@ pub fn styled_menu(
     }
     let vibrant = style.vibrant;
     menu_with(open, on_dismiss, options, move |m| {
-        body(m, groups, vibrant, origin)
+        body(m, groups, vibrant, origin, style.match_width)
     })
 }
+
+/// The most an item is wide on its own.
+const MOST_WIDE: f32 = 280.0;
 
 /// The sizes of a menu of a density.
 #[derive(Clone, Copy)]
@@ -203,12 +206,14 @@ impl Metrics {
     }
 }
 
-/// What builds the groups of a menu or a submenu each time it opens, growing from `origin`.
+/// What builds the groups of a menu or a submenu each time it opens, growing from `origin`. The
+/// items of a `wide` one go along with it when it is made wider than they are.
 fn body(
     m: MenuState,
     groups: Vec<Vec<MenuItem>>,
     vibrant: bool,
     origin: (f32, f32),
+    wide: bool,
 ) -> impl Fn() -> Div + 'static {
     let fade = follow(move || if m.open() { 1.0f32 } else { 0.0 }, fast_effects());
     let size = follow(move || if m.open() { 1.0f32 } else { 0.8 }, fast_spatial());
@@ -227,7 +232,7 @@ fn body(
                 groups
                     .into_iter()
                     .enumerate()
-                    .map(|(i, items)| group(m, i, count, items, vibrant, next.clone()))
+                    .map(|(i, items)| group(m, i, count, items, vibrant, wide, next.clone()))
                     .collect::<Vec<_>>(),
             )
     }
@@ -252,6 +257,7 @@ fn group(
     count: usize,
     items: Vec<MenuItem>,
     vibrant: bool,
+    wide: bool,
     next: Rc<Cell<usize>>,
 ) -> Div {
     let sizes = Metrics::now();
@@ -285,7 +291,14 @@ fn group(
                     let at = next.get();
                     next.set(at + 1);
                     let (outer, inner) = sizes.item_corners;
-                    item_view(m, item, place_corners(j, total, outer, inner), vibrant, at)
+                    item_view(
+                        m,
+                        item,
+                        place_corners(j, total, outer, inner),
+                        vibrant,
+                        wide,
+                        at,
+                    )
                 })
                 .collect::<Vec<_>>(),
         );
@@ -297,7 +310,14 @@ fn group(
     node
 }
 
-fn item_view(m: MenuState, item: MenuItem, corners: Corners, vibrant: bool, at: usize) -> Div {
+fn item_view(
+    m: MenuState,
+    item: MenuItem,
+    corners: Corners,
+    vibrant: bool,
+    wide: bool,
+    at: usize,
+) -> Div {
     let MenuItem {
         label,
         supporting,
@@ -421,15 +441,23 @@ fn item_view(m: MenuState, item: MenuItem, corners: Corners, vibrant: bool, at: 
         let off = is_off.clone();
         choice = choice.disabled_when(move || off());
     }
+    // Only so much of a long text makes a menu wider. In a wide one that goes for the text alone,
+    // as the item is as wide as the menu.
+    let row = if wide { div() } else { div().max_w(MOST_WIDE) };
+    let line = move |view: Div| {
+        if wide {
+            view.max_w(MOST_WIDE - 2.0 * size.item_pad)
+        } else {
+            view
+        }
+    };
     let node = ink.paint(
         ink.listen(
-            div()
-                .flex()
+            row.flex()
                 .flex_row()
                 .items_center()
                 .mx(4.0)
                 .min_h(size.item_height)
-                .max_w(280.0)
                 .px(size.item_pad)
                 .py(if supporting.is_some() { 6.0 } else { 0.0 })
                 .select_none()
@@ -455,10 +483,11 @@ fn item_view(m: MenuState, item: MenuItem, corners: Corners, vibrant: bool, at: 
                         .flex()
                         .flex_col()
                         .flex_grow(1.0)
-                        .child(size.label.apply(div().child(text(label))))
+                        .child(line(size.label.apply(div().child(text(label)))))
                         .children(
-                            supporting
-                                .map(|line| TextStyle::BODY_MEDIUM.apply(div().child(text(line)))),
+                            supporting.map(|it| {
+                                line(TextStyle::BODY_MEDIUM.apply(div().child(text(it))))
+                            }),
                         ),
                 )
                 .children(trailing.map(|line| size.label.apply(div().ml(12.0).child(text(line)))))
@@ -467,7 +496,7 @@ fn item_view(m: MenuState, item: MenuItem, corners: Corners, vibrant: bool, at: 
     );
     match submenu {
         Some(groups) if opens => m.submenu(at, node, move |child| {
-            body(child, (*groups).clone(), vibrant, (0.0, 0.0))
+            body(child, (*groups).clone(), vibrant, (0.0, 0.0), false)
         }),
         _ => m.item(at, node, choice),
     }

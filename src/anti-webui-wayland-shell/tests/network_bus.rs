@@ -7,8 +7,8 @@
 mod common;
 
 use anti_webui_wayland_shell::{
-    ConnectionKind, Connectivity, DeviceKind, DeviceState, IpMethod, IpSettings, NetError,
-    Security, network,
+    ActivationState, ConnectionKind, Connectivity, DeviceKind, DeviceState, IpMethod, IpSettings,
+    NetError, Security, network,
 };
 use common::until;
 use std::cell::RefCell;
@@ -41,6 +41,11 @@ impl Root {
             path(&format!("{NM}/Devices/1")),
             path(&format!("{NM}/Devices/2")),
         ]
+    }
+
+    #[zbus(property)]
+    fn active_connections(&self) -> Vec<OwnedObjectPath> {
+        vec![path(&format!("{NM}/ActiveConnection/1"))]
     }
 
     #[zbus(property)]
@@ -184,6 +189,23 @@ impl Ap {
     }
 }
 
+struct Active {
+    state: u32,
+}
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+impl Active {
+    #[zbus(property)]
+    fn connection(&self) -> OwnedObjectPath {
+        path(&format!("{NM}/Settings/1"))
+    }
+
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        self.state
+    }
+}
+
 struct Settings;
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Settings")]
@@ -289,6 +311,12 @@ fn networks_are_read_followed_and_joined() {
             .await
             .unwrap();
         }
+        s.at(
+            format!("{NM}/ActiveConnection/1").as_str(),
+            Active { state: 1 },
+        )
+        .await
+        .unwrap();
         s.at(format!("{NM}/Settings").as_str(), Settings)
             .await
             .unwrap();
@@ -433,6 +461,34 @@ fn networks_are_read_followed_and_joined() {
         .find(|a| a.ssid == "home")
         .unwrap();
     assert_eq!((home.strength, home.active), (40, true));
+
+    // Once connected, when it was last used is read again: NetworkManager doesn't tell.
+    assert_eq!(net.connections()[0].state, ActivationState::Activating);
+    zbus::block_on(async {
+        let s = fake.object_server();
+        let saved = s
+            .interface::<_, Saved>(format!("{NM}/Settings/1").as_str())
+            .await
+            .unwrap();
+        saved
+            .get_mut()
+            .await
+            .settings
+            .get_mut("connection")
+            .unwrap()
+            .insert("timestamp".into(), value(1_700_000_000u64));
+        let active = s
+            .interface::<_, Active>(format!("{NM}/ActiveConnection/1").as_str())
+            .await
+            .unwrap();
+        active.get_mut().await.state = 2;
+        let emitter: &SignalEmitter = active.signal_emitter();
+        active.get().await.state_changed(emitter).await.unwrap();
+    });
+    until("connected", || {
+        let c = &net.connections()[0];
+        c.state == ActivationState::Activated && c.last_used == 1_700_000_000
+    });
 
     // Turning Wi-Fi off sets the property.
     let done = Rc::new(RefCell::new(None));

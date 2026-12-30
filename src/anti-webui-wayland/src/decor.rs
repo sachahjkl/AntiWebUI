@@ -352,6 +352,9 @@ impl State {
         if let Some(p) = self.pointer.take() {
             p.release();
         }
+        if let Some(t) = self.touch.take() {
+            crate::state::release_touch(&t);
+        }
         if let Some(k) = self.keyboard.take() {
             k.release();
         }

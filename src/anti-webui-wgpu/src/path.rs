@@ -947,7 +947,8 @@ impl PathPass {
         let mut jobs: Vec<Job<'_>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         self.collect_jobs(primitives, &mut jobs, &mut seen);
-        if jobs.len() < MANY_SHAPES {
+        // A browser has no threads for us.
+        if jobs.len() < MANY_SHAPES || cfg!(target_arch = "wasm32") {
             return;
         }
         self.ensure_pipeline(device);
@@ -1248,15 +1249,10 @@ fn push_rows(d: &PathDraw, m: Affine, clip: ([f32; 4], [f32; 4]), table: &mut Ve
     ]);
     table.push([matrix[4] as f32, matrix[5] as f32, focus[0], focus[1]]);
     for stop in &g.stops {
+        // Not premultiplied, as SVG goes between them: a stop that shows nothing still has a color,
+        // which what is next to it goes to.
         let c = stop.color;
-        let p = c.premultiplied();
-        let a = p[3];
-        let straight = if a > 0.0 {
-            [p[0] / a, p[1] / a, p[2] / a, a]
-        } else {
-            [0.0; 4]
-        };
-        table.push(straight);
+        table.push([c.r, c.g, c.b, c.a]);
         table.push([stop.offset, 0.0, 0.0, 0.0]);
     }
 }

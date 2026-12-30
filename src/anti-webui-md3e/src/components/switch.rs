@@ -187,6 +187,8 @@ fn look(state: SwitchState, style: SwitchStyle) -> Div {
             symbol.map(move |symbol| {
                 sized_icon(symbol, icon)
                     .absolute()
+                    .inset(0.0)
+                    .m(AUTO)
                     .transition_of([Prop::Opacity], Transition::ms(100).ease_out())
                     .dyn_style(move |s| {
                         let c = color_scheme();
@@ -197,8 +199,7 @@ fn look(state: SwitchState, style: SwitchStyle) -> Div {
                             (true, true) => c.on_surface.with_alpha(0.38),
                             (true, false) => c.surface_container_highest.with_alpha(0.38),
                         };
-                        let inset = (size.get() - icon) / 2.0;
-                        let s = s.text_color(color).left(inset).top(inset);
+                        let s = s.text_color(color);
                         if on == shown_when_on {
                             s
                         } else {
@@ -210,6 +211,13 @@ fn look(state: SwitchState, style: SwitchStyle) -> Div {
     let on_mark = mark(on_icon, true, checked.clone(), disabled.clone());
     let off_mark = mark(off_icon, false, checked.clone(), disabled.clone());
 
+    // Measured from the outside of the track, so over its border, and in the middle of its height.
+    let on_track = move |node: Div| {
+        div()
+            .absolute()
+            .inset(-outline)
+            .child(node.absolute().top(0.0).bottom(0.0).my(AUTO))
+    };
     let track = div()
         .relative()
         .w(width)
@@ -237,17 +245,12 @@ fn look(state: SwitchState, style: SwitchStyle) -> Div {
             };
             focus_ring(s.bg(background).border_color(border), focused.get(), &c)
         })
-        .child(halo(&ink, halo_size).dyn_style(move |s| {
-            // The inside of the border is where this is measured from.
-            s.left(x.get() + size.get() / 2.0 - halo_size / 2.0 - outline)
-                .top(height / 2.0 - halo_size / 2.0 - outline)
-        }))
-        .child(
+        .child(on_track(halo(&ink, halo_size).dyn_style(move |s| {
+            s.left(x.get() + size.get() / 2.0 - halo_size / 2.0)
+        })))
+        .child(on_track(
             div()
-                .absolute()
-                .flex()
-                .items_center()
-                .justify_center()
+                .aspect_ratio(1.0)
                 .transition_of([Prop::Background], Transition::ms(100).ease_out())
                 .dyn_style(move |s| {
                     let c = color_scheme();
@@ -259,16 +262,11 @@ fn look(state: SwitchState, style: SwitchStyle) -> Div {
                         (true, false) => mix_premultiplied(c.surface, c.on_surface, 0.38),
                     };
                     let (size, x) = (size.get(), x.get());
-                    s.left(x - outline)
-                        .top((height - size) / 2.0 - outline)
-                        .w(size)
-                        .h(size)
-                        .rounded(size / 2.0)
-                        .bg(background)
+                    s.left(x).h(size).rounded(size / 2.0).bg(background)
                 })
                 .children(on_mark)
                 .children(off_mark),
-        );
+        ));
     let root_off = disabled.clone();
     ink.listen_centered(
         div()

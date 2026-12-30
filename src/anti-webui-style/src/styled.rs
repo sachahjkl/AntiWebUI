@@ -260,6 +260,10 @@ pub trait Styled: Sized {
         content_visibility_auto => content_visibility = ContentVisibility::Auto;
         /// CSS `content-visibility: hidden`: the contents are never laid out or painted.
         content_visibility_hidden => content_visibility = ContentVisibility::Hidden;
+        /// What scrolls up and down starts at its end, and stays there when what is in it or its own
+        /// height changes, for as long as it is scrolled to the end: for a chat or a log. Once it is
+        /// scrolled up, it stays where it is until it is scrolled to the end again.
+        stay_at_end => stays_at_end = true;
         /// While the contents are skipped and their size isn't remembered yet, they are measured
         /// with their text estimated instead of shaped. Not in CSS.
         estimate_contents => estimate_contents = true;

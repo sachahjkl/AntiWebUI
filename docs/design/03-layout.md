@@ -10,7 +10,7 @@ taffy の丸め（`round_layout`）は辺をスナップする B 方式であり
 | flex | `direction`（row/column）, `wrap`, `justify_content`, `align_content`, `align_items`, `align_self`, `gap`, `grow`, `shrink`, `basis` |
 | サイズ | `width/height/min/max`（`Px` / `Percent` / `Auto`） |
 | 余白 | `margin`, `padding`, `border` |
-| position | `Relative`, `Absolute`（`inset`、親のパディングボックス基準） |
+| position | `Relative`, `Absolute`（`inset`、親のパディングボックス基準。`margin: auto` で中央に置ける） |
 | z_index | 重なり順。レイアウトには影響しない（[09](09-shadows-stacking-popups.md)） |
 | overflow | `Visible`, `Hidden`, `Scroll`（スクロールオフセットは物理 px 整数） |
 
@@ -45,6 +45,19 @@ taffy の丸め（`round_layout`）は辺をスナップする B 方式であり
 | 折り返しなし | 使える幅と、項目の min-content の合計の広い方。そこから縮む |
 
 あわせて、横の項目の基準サイズを max-content にした。以前は使える幅で頭打ちにしていて、`flex-shrink: 0` のときや、基準サイズに比例して縮むときの結果が CSS と違っていた。逆順の方向では、マージンが逆の辺に付いていた問題も直した。
+
+## `absolute` と `margin: auto`
+
+CSS と同じく、`absolute` の要素の両側の `inset` と大きさが決まっていて、両側のマージンが `auto` なら、余りを両側に分けて中央に置く。
+
+```rust
+div().absolute().inset(0.0).m(AUTO).size(16.0)               // 縦も横も中央
+div().absolute().top(0.0).bottom(0.0).my(AUTO).h(h).aspect_ratio(1.0) // 縦だけ中央の正方形
+```
+
+- **余りが奇数のときは、要素を 1px 小さくする。** 位置だけで分けると中心が 0.5px ずれ、大きさをアニメーションさせると 1px 変わるたびに中心が揺れて見える。大きさは指定から最大 1.5px 小さくなる（丸めの 0.5px と合わせて）。同じ指定でも親によって大きさが 1px 変わりうるのは、この書き方をした要素だけ。
+- 余りより大きい要素は、横は始まりの辺に揃え、縦は両側に同じだけはみ出す（CSS 2.1 10.3.7、10.6.4）。
+- 片側だけの `auto` と、`absolute` でない要素の `auto` は 0 として扱う（CSS とは違う）。
 
 ## 整数分配
 

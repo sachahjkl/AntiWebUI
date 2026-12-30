@@ -335,8 +335,10 @@ fn radio_look(radio: RadioState, style: RadioStyle) -> Div {
             .child(
                 div()
                     .absolute()
-                    .left(3.0)
-                    .top(3.0)
+                    // Not `.left(3.0).top(3.0)`, which is rounded apart from the sizes: see R8 in
+                    // `docs/design/01-pixel-model.md`.
+                    .inset(0.0)
+                    .m(AUTO)
                     .w(DOT)
                     .h(DOT)
                     .rounded(DOT / 2.0)

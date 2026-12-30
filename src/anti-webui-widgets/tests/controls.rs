@@ -189,6 +189,32 @@ fn options() -> Vec<(u32, String)> {
 }
 
 #[test]
+fn the_dot_of_a_radio_button_is_in_the_middle_at_every_scale() {
+    set_theme(Theme::light());
+    for n in 120..=360 {
+        let mut ui = start_at(|| column_of(radio(signal(1), 1, "One")), Scale(n));
+        let scene = run(&mut ui, 300);
+        let boxes = boxes(&scene);
+        let ring = boxes
+            .iter()
+            .find(|q| q.border_widths[0] > 0)
+            .expect("the circle")
+            .rect;
+        let dot = boxes
+            .iter()
+            .find(|q| q.background == Theme::light().on_accent.snapped())
+            .expect("the dot")
+            .rect;
+        assert_eq!(dot.width, dot.height);
+        assert_eq!(
+            (dot.x - ring.x, dot.y - ring.y),
+            (ring.right() - dot.right(), ring.bottom() - dot.bottom()),
+            "{dot:?} in {ring:?} at {n}"
+        );
+    }
+}
+
+#[test]
 fn a_radio_group_is_one_stop_and_goes_with_the_arrows() {
     let chosen = signal(0u32);
     let after = Rc::new(Cell::new(0));

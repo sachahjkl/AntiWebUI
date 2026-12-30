@@ -10,7 +10,7 @@
 | `wl_subcompositor` | バブル（[09](09-shadows-stacking-popups.md)） | 任意（無ければ grab なしの `xdg_popup`） |
 | `wp_fractional_scale_v1` + `wp_viewporter` | 小数スケール | 推奨（無ければ `preferred_buffer_scale` の整数スケール） |
 | `zxdg_decoration_manager_v1` | サーバ側装飾 | 推奨（無い場合は装飾なし。CSD は将来） |
-| `wl_seat`（pointer / keyboard） | 入力 | ○ |
+| `wl_seat`（pointer / keyboard / touch） | 入力 | ○ |
 | `wp_cursor_shape_v1` | カーソル形状 | 任意 |
 | `zwp_text_input_v3` | IME | 任意 |
 | `wl_data_device_manager` | クリップボード | 任意 |
@@ -58,6 +58,16 @@ loop {
 - `axis_stop` が必ず届くのは `finger` だけなので（プロトコルの規定）、他のソースでは慣性を始めない。
 - 片方の軸だけの `axis_stop` と、もう片方の軸の移動が同じフレームに来たら、指はまだ動いている。
 - `zwp_pointer_gesture_hold_v1` の `begin` は `Held` にする。
+
+## タッチ
+
+`wl_touch` の指の位置を、`WindowEvent::Touch` としてそのまま core に渡す。タップ、スクロール、ドラッグのどれになるかは core が決める（[08](08-scrolling-and-settings.md) の「タッチ」）。
+
+- 追うのは最初に触れた指だけ。その指が離れるまで、ほかの指は無視する。1 本だけなので `frame` でまとめる必要はない。
+- `cancel` と、シートからタッチの機能がなくなったときは `Cancelled` にする。`Ended` にするとタップとして扱われてしまう。
+- 触れている間にポップアップが閉じても、座標は閉じる前の原点から計算し続ける。
+- `down` のシリアルは、ポップアップの grab、ウィンドウの移動、ドラッグの開始にも使う。
+- 自前の枠（ウィンドウの端）のタッチでのサイズ変更にはまだ対応していない。
 
 ## ポップアップ
 

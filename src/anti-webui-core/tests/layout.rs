@@ -111,6 +111,89 @@ fn absolute_and_block() {
 }
 
 #[test]
+fn auto_margins_center_what_is_absolute_at_every_scale_and_size() {
+    for n in [120, 150, 180, 210, 216, 240] {
+        let scale = Scale(n);
+        let (outer, inner) = (node_ref(), node_ref());
+        let size = signal(16.0f32);
+        let mut ui = mount((400, 400), scale, move || {
+            div().child(
+                div().relative().w(52.0).h(32.0).node_ref(outer).child(
+                    div()
+                        .absolute()
+                        .inset(0.0)
+                        .m(AUTO)
+                        .dyn_style(move |s| s.w(size.get()).h(size.get()))
+                        .node_ref(inner),
+                ),
+            )
+        });
+        for i in 0..=240 {
+            let wanted = 16.0 + i as f32 * 0.05;
+            size.set(wanted);
+            ui.update();
+            let (o, r) = (rect(outer), rect(inner));
+            let at = format!("{wanted} at {n}/120: {r:?} in {o:?}");
+            assert_eq!(r.x - o.x, o.right() - r.right(), "{at}");
+            assert_eq!(r.y - o.y, o.bottom() - r.bottom(), "{at}");
+            for side in [r.width, r.height] {
+                let off = scale.px(wanted) - side;
+                assert!((0..=1).contains(&off), "{at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_margins_center_along_one_side_and_keep_a_ratio() {
+    let r = node_ref();
+    let _ui = mount((300, 300), Scale::ONE, move || {
+        div().relative().w(100.0).h(40.0).child(
+            div()
+                .absolute()
+                .left(7.0)
+                .top(4.0)
+                .bottom(0.0)
+                .my(AUTO)
+                .h(19.0)
+                .aspect_ratio(1.0)
+                .node_ref(r),
+        )
+    });
+    // 17 left of the 36 under the inset: one off the size for 9 on each side.
+    assert_eq!(rect(r), RectI::new(7, 13, 18, 18));
+}
+
+#[test]
+fn auto_margins_of_what_is_too_big_or_has_no_size() {
+    let (big, open, single) = (node_ref(), node_ref(), node_ref());
+    let _ui = mount((300, 300), Scale::ONE, move || {
+        div()
+            .relative()
+            .ml(50.0)
+            .mt(50.0)
+            .w(40.0)
+            .h(40.0)
+            .child(div().absolute().inset(0.0).m(AUTO).size(60.0).node_ref(big))
+            .child(div().absolute().inset(5.0).m(AUTO).node_ref(open))
+            .child(
+                div()
+                    .absolute()
+                    .inset(0.0)
+                    .ml(AUTO)
+                    .size(11.0)
+                    .node_ref(single),
+            )
+    });
+    // As in CSS 2.1 10.3.7 and 10.6.4: from the start across, over both ends down.
+    assert_eq!(rect(big), RectI::new(50, 40, 60, 60));
+    // Without a size it goes from one inset to the other.
+    assert_eq!(rect(open), RectI::new(55, 55, 30, 30));
+    // One auto margin alone counts as none.
+    assert_eq!(rect(single), RectI::new(50, 50, 11, 11));
+}
+
+#[test]
 fn text_measures_and_wraps() {
     let t = node_ref();
     let _ui = mount((120, 400), Scale(120), move || {

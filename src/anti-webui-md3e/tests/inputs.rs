@@ -7,9 +7,9 @@ use anti_webui::core::event::{NamedKey, WindowEvent};
 use anti_webui::core::geometry::PointI;
 use anti_webui::prelude::*;
 use anti_webui_md3e::components::{
-    ButtonKind, Date, DatePickerStyle, SearchStyle, SplitButtonStyle, TextFieldStyle,
+    ButtonKind, Date, DatePickerStyle, MenuStyle, SearchStyle, SplitButtonStyle, TextFieldStyle,
     TimePickerStyle, date_picker, dropdown_field, fab_menu, fab_menu_item, menu, menu_item,
-    outlined_text_field, search_bar, split_button, text_field, time_picker,
+    outlined_text_field, search_bar, split_button, styled_menu, text_field, time_picker,
 };
 use anti_webui_md3e::icons;
 use common::*;
@@ -231,6 +231,35 @@ fn a_menu_can_open_again_after_a_press_outside() {
     // Right away, while it would still be fading.
     open.set(true);
     assert_eq!(popups_shown(&mut ui).len(), 1, "built again");
+}
+
+#[test]
+fn the_items_of_a_menu_are_as_wide_as_what_it_hangs_from() {
+    for width in [150.0, 400.0] {
+        let mut ui = start_ui(move || {
+            let anchor = node_ref();
+            div()
+                .child(div().node_ref(anchor).w(width).h(40.0))
+                .child(styled_menu(
+                    || true,
+                    || {},
+                    vec![vec![
+                        menu_item("One").selected_when(|| true),
+                        menu_item("Two"),
+                    ]],
+                    MenuStyle::new().anchor(anchor).match_anchor_width(),
+                ))
+        });
+        let params = open_menu(&mut ui);
+        assert_eq!(params.wanted.width as f32, width);
+        settle(&mut ui);
+        let frame = ui.paint_frame(std::time::Instant::now());
+        let scene = &frame.popups[0].1;
+        let item = colored(scene, C.tertiary_container)
+            .pop()
+            .expect("the selected item");
+        assert_eq!(item.rect.width as f32, width - 8.0);
+    }
 }
 
 #[test]

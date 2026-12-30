@@ -41,6 +41,8 @@ pub struct Toplevel {
     target: Target,
     /// The same window in `ext_foreign_toplevel_list`, when `target` is in the other.
     ext: Option<ext_handle::ExtForeignToplevelHandleV1>,
+    /// All of it was told once. Until then it is neither shown nor paired.
+    done: bool,
 }
 
 impl Toplevel {
@@ -205,7 +207,8 @@ pub(crate) struct State {
     next: u64,
     /// Windows as they are being told of, until `done`.
     entries: Vec<Toplevel>,
-    /// There are wlr windows, and these are ext ones to pair with them.
+    /// The ext windows to pair with the wlr ones, when the ext list is only for that
+    /// (`Shared::pairs`).
     shadows: Option<Vec<Shadow>>,
 }
 
@@ -235,6 +238,7 @@ impl State {
             parent: None,
             target,
             ext: None,
+            done: false,
         });
     }
 
@@ -255,7 +259,7 @@ impl State {
             let free: Vec<&Toplevel> = self
                 .entries
                 .iter()
-                .filter(|t| t.ext.is_none() && t.app_id == s.app_id)
+                .filter(|t| t.done && t.ext.is_none() && t.app_id == s.app_id)
                 .collect();
             let Some(id) = free
                 .iter()
@@ -279,8 +283,9 @@ impl State {
     }
 
     fn publish(&self, list: &SharedSignal<Vec<Toplevel>>) {
-        if list.with_untracked(|l| *l != self.entries) {
-            list.set(self.entries.clone());
+        let done = || self.entries.iter().filter(|t| t.done);
+        if list.with_untracked(|l| !l.iter().eq(done())) {
+            list.set(done().cloned().collect());
         }
     }
 }
@@ -295,7 +300,6 @@ impl Dispatch<wlr_manager::ZwlrForeignToplevelManagerV1, Arc<Shared>> for Conn {
         _: &QueueHandle<Self>,
     ) {
         if let wlr_manager::Event::Toplevel { toplevel } = event {
-            conn.toplevels.shadows.get_or_insert_with(Vec::new);
             conn.toplevels.add(Target::Wlr(toplevel));
         }
     }
@@ -376,6 +380,9 @@ impl Dispatch<wlr_handle::ZwlrForeignToplevelHandleV1, SharedData> for Conn {
                 }
             }
             wlr_handle::Event::Done => {
+                if let Some(t) = conn.toplevels.find(&target) {
+                    t.done = true;
+                }
                 conn.toplevels.pair();
                 if let Some(list) = data.list() {
                     conn.toplevels.publish(&list);
@@ -468,6 +475,9 @@ impl Dispatch<ext_handle::ExtForeignToplevelHandleV1, SharedData> for Conn {
                 }
             }
             ext_handle::Event::Done => {
+                if let Some(t) = conn.toplevels.find(&target) {
+                    t.done = true;
+                }
                 if let Some(list) = data.list() {
                     conn.toplevels.publish(&list);
                 }

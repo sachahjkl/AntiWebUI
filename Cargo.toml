@@ -23,6 +23,7 @@ members = [
     "src/anti-webui-wayland-shell",
     "src/anti-webui-windows",
     "src/anti-webui-macos",
+    "src/anti-webui-web",
 ]
 
 [workspace.package]
@@ -51,12 +52,13 @@ anti-webui-wayland = { path = "src/anti-webui-wayland", version = "0.1.0" }
 anti-webui-x11 = { path = "src/anti-webui-x11", version = "0.1.0" }
 anti-webui-macos = { path = "src/anti-webui-macos", version = "0.1.0" }
 anti-webui-windows = { path = "src/anti-webui-windows", version = "0.1.0" }
+anti-webui-web = { path = "src/anti-webui-web", version = "0.1.0" }
 anti-webui-wayland-shell = { path = "src/anti-webui-wayland-shell", version = "0.1.0" }
 anti-webui-symbols-outlined = { path = "src/anti-webui-symbols-outlined", version = "0.1.0" }
 
 wgpu = "30"
 naga = { version = "30", features = ["wgsl-in"] }
-parley = { version = "0.12", features = ["complex-scripts"] }
+parley = "0.12"
 swash = "0.2.10"
 icu_properties = "2"
 wayland-client = "0.31.15"

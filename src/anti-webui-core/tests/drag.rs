@@ -1047,6 +1047,65 @@ fn files_from_elsewhere_are_read_after_the_drop_and_then_told() {
 }
 
 #[test]
+fn a_place_that_only_keeps_things_takes_copies() {
+    let dropped = Rc::new(RefCell::new(Vec::new()));
+    let d = dropped.clone();
+    let mut ui = mount(|| {
+        boxed()
+            .on_drop_text(move |s, e| d.borrow_mut().push((s.to_owned(), e.action)))
+            .drop_copies()
+    });
+    ui.set_platform_drag(true);
+    entered(&mut ui, 10.0, 10.0, &["text/plain"]);
+    assert_eq!(
+        requests_of(&mut ui),
+        [PlatformRequest::AcceptDrag(Some((
+            "text/plain".into(),
+            DragAction::Copy
+        )))]
+    );
+    ui.handle_event(WindowEvent::DragDropped {
+        position: at(10.0, 10.0),
+        action: DragAction::Copy,
+    });
+    ui.handle_event(WindowEvent::DropData {
+        mime: "text/plain".into(),
+        bytes: b"kept".to_vec(),
+    });
+    assert_eq!(*dropped.borrow(), [("kept".to_owned(), DragAction::Copy)]);
+}
+
+#[test]
+fn copies_are_taken_within_the_program_unless_only_moving_is_allowed() {
+    for (allowed, expected) in [
+        (DragActions::Both, DragResult::Copied),
+        (DragActions::Move, DragResult::Moved),
+    ] {
+        let ended = Rc::new(Cell::new(None));
+        let e = ended.clone();
+        let mut ui = mount(|| {
+            div()
+                .child(
+                    boxed()
+                        .draggable(move || DragData::new(1u32).actions(allowed))
+                        .on_drag_end(move |r| e.set(Some(r))),
+                )
+                .child(
+                    boxed()
+                        .top(120.0)
+                        .drop_target(|_: &u32, _| {})
+                        .drop_copies(),
+                )
+        });
+        press(&mut ui, 10.0, 10.0);
+        moved(&mut ui, 30.0, 30.0);
+        moved(&mut ui, 10.0, 150.0);
+        release(&mut ui, 10.0, 150.0);
+        assert_eq!(ended.get(), Some(expected));
+    }
+}
+
+#[test]
 fn what_is_not_taken_from_elsewhere_is_refused() {
     let mut ui = mount(|| boxed().on_drop_files(|_, _| {}));
     ui.set_platform_drag(true);
@@ -1247,12 +1306,47 @@ fn a_platform_drag_of_another_window_of_the_thread_keeps_its_value() {
         position: at(250.0, 10.0),
         action: DragAction::Move,
     });
-    assert_eq!(*got.borrow(), ["card 1"], "the drop target has the card itself");
+    assert_eq!(
+        *got.borrow(),
+        ["card 1"],
+        "the drop target has the card itself"
+    );
     assert_eq!(requests_of(&mut target), [PlatformRequest::FinishDrop]);
 
     // The window that started it ends it when the platform says.
     source.handle_event(WindowEvent::DragSourceEnded(DragResult::Moved));
     assert_eq!(result.get(), Some(DragResult::Moved));
+}
+
+#[test]
+fn a_platform_drag_that_left_is_over_nothing_whatever_is_laid_out() {
+    let over = Rc::new(Cell::new(false));
+    let wide = Rc::new(Cell::new(None));
+    let mut ui = mount({
+        let (over, wide) = (over.clone(), wide.clone());
+        move || {
+            let width = signal(200.0f32);
+            wide.set(Some(width));
+            boxed()
+                .dyn_style(move |s| s.w(width.get()))
+                .draggable(|| DragData::new(1u32))
+                .drop_target(|_: &u32, _| {})
+                .on_drag_hover(move |h| over.set(h))
+        }
+    });
+    ui.set_platform_drag(true);
+    press(&mut ui, 10.0, 10.0);
+    moved(&mut ui, 50.0, 10.0);
+    entered(&mut ui, 50.0, 10.0, &["text/plain"]);
+    assert!(over.get());
+    ui.handle_event(WindowEvent::DragLeft);
+    assert!(!over.get());
+    // It is laid out again, still where the drag last was.
+    wide.get().expect("mounted").set(180.0);
+    ui.update();
+    assert!(!over.get());
+    entered(&mut ui, 60.0, 10.0, &["text/plain"]);
+    assert!(over.get(), "it can come back");
 }
 
 #[test]

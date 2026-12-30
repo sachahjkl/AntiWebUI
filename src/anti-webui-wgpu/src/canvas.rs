@@ -437,6 +437,15 @@ fn guarded<R>(device: &wgpu::Device, f: impl FnOnce() -> R) -> (R, Option<wgpu::
     let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let out = f();
+    #[cfg(target_arch = "wasm32")]
+    let settle = |e| crate::web::error_now_or_logged(e, "gpu_canvas".into());
+    #[cfg(target_arch = "wasm32")]
+    let errors = [
+        settle(validation.pop()),
+        settle(memory.pop()),
+        settle(internal.pop()),
+    ];
+    #[cfg(not(target_arch = "wasm32"))]
     let errors = [validation.pop(), memory.pop(), internal.pop()].map(pollster::block_on);
     (out, errors.into_iter().flatten().next())
 }

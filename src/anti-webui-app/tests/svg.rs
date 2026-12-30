@@ -151,6 +151,27 @@ fn a_gradient_goes_from_one_color_to_the_other() {
 }
 
 #[test]
+fn a_gradient_to_nothing_keeps_the_color_it_fades() {
+    use anti_webui_core::style::Gradient;
+    // White fading out over white is white all along: it doesn't go through a transparent black.
+    let p = draw(|| {
+        div().size_full().bg(Color::WHITE).child(
+            svg().w(100.0).h(100.0).child(
+                svg::rect(0.0, 0.0, 100.0, 100.0).fill(
+                    Gradient::linear(0.0, 0.0, 1.0, 0.0)
+                        .stop(0.0, Color::WHITE.with_alpha(0.0))
+                        .stop(1.0, Color::WHITE),
+                ),
+            ),
+        )
+    });
+    for x in 0..W {
+        let c = px(&p, x, 50);
+        assert!(c.iter().all(|v| *v >= 254), "at {x}: {c:?}");
+    }
+}
+
+#[test]
 fn clipped_by_rounded_corners_around_it() {
     let p = draw(|| {
         div().size_full().bg(Color::WHITE).child(

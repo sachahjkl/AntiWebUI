@@ -201,6 +201,13 @@ impl NodeRef {
         });
     }
 
+    /// Keeps the node where it shows while what is around it changes size in the next layout: what
+    /// scrolls it moves by as much as the node does. What is scrolled to its start stays there, so
+    /// something new above the node shows (CSS scroll anchoring).
+    pub fn hold_in_place(&self) {
+        self.in_window(|id| with_doc(|d| d.hold_in_place(id)));
+    }
+
     /// Whether a point of the window, like [`PointerEvent::position`], is on a scrollbar of this
     /// node or of what it is in, where pressing drags the bar rather than anything else.
     ///
@@ -509,7 +516,11 @@ impl ElementConfig {
             node.listeners.drop = Some(Rc::new(self.drop));
         }
         node.focusable |= self.focusable;
+        let watched = node.listeners.visible_part.is_some();
         let id = create_node(node);
+        if watched {
+            with_doc(|d| d.visibility.watched.insert(id, None));
+        }
         if let Some(f) = self.sheet {
             effect(move || {
                 let sheet = f();
@@ -786,12 +797,37 @@ macro_rules! element_methods {
             self
         }
 
-        /// Takes files dropped here.
+        /// Takes a copy of what is dropped here where it may be either copied or moved, without a
+        /// key held for that: for a place that only keeps things, where what they came from
+        /// shouldn't lose them. What may only be moved is still moved.
+        pub fn drop_copies(mut self) -> Self {
+            self.cfg.drop.copies = true;
+            self
+        }
+
+        /// Takes files of the system dropped here, by their paths. In a browser there are none:
+        /// use [`on_files`](Self::on_files).
         pub fn on_drop_files(
             mut self,
             f: impl Fn(&[std::path::PathBuf], &DropEvent) + 'static,
         ) -> Self {
             self.cfg.drop.files(f);
+            self
+        }
+
+        /// Takes files however they come: dropped here, or pasted while the focus is here or in
+        /// something in here. A copied picture comes as a file too. It works the same in every
+        /// place this runs, browsers included, where files have no path. While files are over it,
+        /// [`drag_over`](Self::drag_over) and [`on_drag_hover`](Self::on_drag_hover) say so.
+        ///
+        /// Of nested ones the innermost takes them. With nothing focused, what is pasted goes to
+        /// the outermost one, the first if there are several. Text that is pasted goes to the input with the focus
+        /// as always. See `docs/design/43-files.md`.
+        pub fn on_files(
+            mut self,
+            f: impl Fn(&[crate::files::ReceivedFile], &crate::files::FilesFrom) + 'static,
+        ) -> Self {
+            self.cfg.drop.received(f);
             self
         }
 
@@ -836,6 +872,21 @@ macro_rules! element_methods {
                 Some(old) => Rc::new(move |w, h| {
                     old(w, h);
                     f(w, h);
+                }),
+                None => Rc::new(f),
+            });
+            self
+        }
+
+        /// Called with the part of the node that shows, from its own top left in logical pixels, when
+        /// it first has a place and whenever that part changes: by scrolling anything around the
+        /// node, by layout, or with the window. The part is empty while none of the node shows. It
+        /// comes before anything is painted, so what `f` puts into the node is there in time.
+        pub fn on_visible_part(mut self, f: impl Fn(crate::geometry::RectF) + 'static) -> Self {
+            self.cfg.listeners.visible_part = Some(match self.cfg.listeners.visible_part.take() {
+                Some(old) => Rc::new(move |r| {
+                    old(r);
+                    f(r);
                 }),
                 None => Rc::new(f),
             });

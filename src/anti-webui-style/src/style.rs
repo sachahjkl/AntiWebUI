@@ -183,6 +183,7 @@ define_style! {
     overflow_y: Overflow = Overflow::Visible, local;
     /// See `docs/design/29-content-visibility.md`.
     content_visibility: ContentVisibility = ContentVisibility::Visible, local;
+    stays_at_end: bool = false, local;
     /// Logical pixels: the size of the content box while the contents are skipped and their size
     /// isn't remembered.
     contain_intrinsic_width: Option<f32> = None, local;

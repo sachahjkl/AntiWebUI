@@ -2,7 +2,8 @@
 
 mod common;
 
-use anti_webui::core::event::NamedKey;
+use anti_webui::core::event::{NamedKey, WindowEvent};
+use anti_webui::core::geometry::{Scale, SizeI};
 use anti_webui::prelude::*;
 use anti_webui_md3e::components::{
     CheckState, CheckboxStyle, ChipStyle, RadioStyle, SliderStyle, SwitchStyle, assist_chip,
@@ -10,7 +11,7 @@ use anti_webui_md3e::components::{
     styled_checkbox, styled_radio_button, styled_slider, styled_switch, suggestion_chip, switch,
     tri_state_checkbox,
 };
-use anti_webui_md3e::icons;
+use anti_webui_md3e::{Density, icons, set_density};
 use common::*;
 
 fn handle(scene: &anti_webui::core::scene::Scene, color: Color) -> (i32, i32) {
@@ -63,6 +64,53 @@ fn the_handle_of_a_switch_bounces_on_its_way() {
         furthest = furthest.max(colored(scene, C.on_primary).pop().map_or(0, |q| q.rect.x));
     });
     assert!(furthest > 24, "went as far as {furthest}");
+}
+
+/// The handle keeps to the middle of the track at every scale, at rest and all the way over.
+#[test]
+fn the_handle_of_a_switch_stays_in_the_middle_of_the_track() {
+    for density in [Density::Standard, Density::Compact] {
+        set_density(density);
+        for n in [120, 150, 180, 210, 216, 240] {
+            let on = signal(false);
+            let track = node_ref();
+            let mut ui = start_ui(move || div().child(switch(on).node_ref(track)));
+            ui.handle_event(WindowEvent::Resized {
+                size: SizeI::new(1000, 800),
+                scale: Scale(n),
+            });
+            settle(&mut ui);
+            let middle = {
+                let r = track.rect().unwrap();
+                // The track is in the middle of what can be touched, on whole pixels.
+                let height = Scale(n).px(if density == Density::Compact {
+                    24.0
+                } else {
+                    32.0
+                });
+                2 * (r.y + (r.height - height).div_euclid(2)) + height
+            };
+            for pressed in [true, false, true, false] {
+                pointer_at(&mut ui, 20.0, 20.0);
+                pointer(&mut ui, 20.0, 20.0, pressed);
+                let mut sizes = std::collections::BTreeSet::new();
+                watch(&mut ui, 500, |scene| {
+                    let color = if on.get_untracked() {
+                        C.on_primary
+                    } else {
+                        C.outline
+                    };
+                    // On its way from one color to the other it is neither.
+                    if let Some(q) = colored(scene, color).pop() {
+                        assert_eq!(q.rect.width, q.rect.height);
+                        assert_eq!(2 * q.rect.y + q.rect.height, middle, "{:?} at {n}", q.rect);
+                        sizes.insert(q.rect.width);
+                    }
+                });
+                assert!(!sizes.is_empty());
+            }
+        }
+    }
 }
 
 #[test]
@@ -151,6 +199,31 @@ fn a_radio_button_has_a_dot_while_selected() {
     assert_eq!((dot.rect.width, dot.rect.height), (10, 10));
     // In the middle of the 48 box.
     assert_eq!((dot.rect.x, dot.rect.y), (19, 19));
+}
+
+/// The sizes and the place of the dot are rounded one by one, and still it is in the middle.
+#[test]
+fn the_dot_of_a_radio_button_is_in_the_middle_at_every_scale() {
+    for n in 120..=360 {
+        let mut ui = start_ui(|| div().child(radio_button(signal(1), 1)));
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1000, 800),
+            scale: Scale(n),
+        });
+        let scene = settle(&mut ui);
+        let ring = boxes(&scene)
+            .into_iter()
+            .find(|q| q.border_widths[0] > 0)
+            .expect("the ring")
+            .rect;
+        let dot = colored(&scene, C.primary).pop().expect("the dot").rect;
+        assert_eq!(dot.width, dot.height);
+        assert_eq!(
+            (dot.x - ring.x, dot.y - ring.y),
+            (ring.right() - dot.right(), ring.bottom() - dot.bottom()),
+            "{dot:?} in {ring:?} at {n}"
+        );
+    }
 }
 
 #[test]

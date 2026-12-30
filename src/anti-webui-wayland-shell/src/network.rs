@@ -330,12 +330,14 @@ impl IpMethod {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IpSettings {
     pub method: IpMethod,
-    /// Each as `address/prefix`; a bare address takes /24 (IPv4) or /64 (IPv6). Only
-    /// [`IpMethod::Manual`] keeps them.
+    /// Each as `address/prefix`; a bare address takes /24 (IPv4) or /64 (IPv6). Some connections
+    /// have them beside an [`IpMethod::Automatic`] or [`IpMethod::Shared`] of theirs; changing the
+    /// method to another than [`IpMethod::Manual`] drops them.
     pub addresses: Vec<String>,
-    /// "" for none. Only [`IpMethod::Manual`] keeps it.
+    /// "" for none. Dropped as `addresses` are.
     pub gateway: String,
-    /// The DNS servers, used with those the network gives.
+    /// The DNS servers, used with those the network gives. Dropped with a method that takes none:
+    /// [`IpMethod::LinkLocal`], [`IpMethod::Disabled`] and, for IPv4, [`IpMethod::Shared`].
     pub dns: Vec<String>,
 }
 
@@ -571,8 +573,8 @@ impl Network {
         })
     }
 
-    /// Changes the common settings of a saved connection, keeping the rest of them. A
-    /// connection in use takes them when it connects again.
+    /// Changes the common settings of a saved connection: those that differ from what is saved,
+    /// keeping the rest. A connection in use takes them when it connects again.
     pub fn save_settings(
         &self,
         connection: &SavedConnection,
@@ -649,7 +651,29 @@ fn owned(v: Value<'_>) -> Result<OwnedValue, ServiceError> {
 }
 
 async fn read_settings(conn: &zbus::Connection, saved: &str) -> Result<Settings, ServiceError> {
-    dbus::call(conn, NM, saved, CONNECTION, "GetSettings", &()).await
+    let mut settings = dbus::call(conn, NM, saved, CONNECTION, "GetSettings", &()).await?;
+    drop_legacy(&mut settings);
+    Ok(settings)
+}
+
+/// Drops the old forms of settings that are there in their new form too. NetworkManager gives
+/// both, and would take the old ones when both were written back, losing what only the new ones
+/// say: the name of a DNS server to check over TLS, or the table of a route.
+fn drop_legacy(settings: &mut Settings) {
+    for name in ["ipv4", "ipv6"] {
+        let Some(section) = settings.get_mut(name) else {
+            continue;
+        };
+        for (old, new) in [
+            ("addresses", "address-data"),
+            ("dns", "dns-data"),
+            ("routes", "route-data"),
+        ] {
+            if section.contains_key(new) {
+                section.remove(old);
+            }
+        }
+    }
 }
 
 /// Writes all the settings of a connection, kept where they are now: on disk or in memory.
@@ -711,12 +735,14 @@ fn address_data(section: &Props, name: &str) -> Vec<String> {
     get::<Vec<HashMap<String, OwnedValue>>>(section, name)
         .unwrap_or_default()
         .iter()
-        .filter_map(|a| {
-            let address: String = get(a, "address")?;
-            let prefix: u32 = get(a, "prefix").unwrap_or(0);
-            Some(format!("{address}/{prefix}"))
-        })
+        .filter_map(address_text)
         .collect()
+}
+
+fn address_text(a: &Props) -> Option<String> {
+    let address: String = get(a, "address")?;
+    let prefix: u32 = get(a, "prefix").unwrap_or(0);
+    Some(format!("{address}/{prefix}"))
 }
 
 /// The DNS servers of a connection's `ipv4` or `ipv6` section: `dns-data` where
@@ -741,10 +767,7 @@ fn dns_of(section: &Props, v6: bool) -> Vec<String> {
     }
 }
 
-fn ip_settings(settings: &Settings, section: &str, v6: bool) -> IpSettings {
-    let Some(s) = settings.get(section) else {
-        return IpSettings::default();
-    };
+fn ip_settings(s: &Props, v6: bool) -> IpSettings {
     IpSettings {
         method: IpMethod::of(&string(s, "method")),
         addresses: address_data(s, "address-data"),
@@ -755,6 +778,12 @@ fn ip_settings(settings: &Settings, section: &str, v6: bool) -> IpSettings {
 
 fn common_settings(settings: &Settings) -> ConnectionSettings {
     let connection = settings.get("connection");
+    let ip = |section: &str, v6| {
+        settings
+            .get(section)
+            .map(|s| ip_settings(s, v6))
+            .unwrap_or_default()
+    };
     ConnectionSettings {
         name: connection.map(|c| string(c, "id")).unwrap_or_default(),
         autoconnect: connection
@@ -762,8 +791,8 @@ fn common_settings(settings: &Settings) -> ConnectionSettings {
             .unwrap_or(true),
         security: security_of(settings),
         key: None,
-        ipv4: ip_settings(settings, "ipv4", false),
-        ipv6: ip_settings(settings, "ipv6", true),
+        ipv4: ip("ipv4", false),
+        ipv6: ip("ipv6", true),
     }
 }
 
@@ -784,79 +813,132 @@ fn ip_address(text: &str, v6: bool) -> Result<IpAddr, ServiceError> {
     }
 }
 
-/// Writes `ip` into a connection's `ipv4` or `ipv6` section. The binary `addresses` and `dns`
-/// go: NetworkManager reads `address-data`, and `dns` is written again from `ip.dns`.
+/// Writes what `ip` changes into a connection's `ipv4` or `ipv6` section, leaving what it doesn't:
+/// a section may say more than [`IpSettings`] can, like `ignore` for a method or a DNS server
+/// with the name to check over TLS.
 fn apply_ip(section: &mut Props, ip: &IpSettings, v6: bool) -> Result<(), ServiceError> {
-    let had_dns_data = section.contains_key("dns-data");
-    for key in ["addresses", "address-data", "gateway", "dns", "dns-data"] {
+    let now = ip_settings(section, v6);
+    let new_method = ip.method != now.method;
+    if new_method {
+        section.insert("method".into(), owned(Value::from(ip.method.name()))?);
+    }
+    let addressed = match ip.method {
+        IpMethod::Manual => true,
+        IpMethod::Automatic | IpMethod::Shared => !new_method,
+        IpMethod::LinkLocal | IpMethod::Disabled => false,
+    };
+    if !addressed {
+        for key in ["addresses", "address-data", "gateway"] {
+            section.remove(key);
+        }
+    } else if new_method || (&ip.addresses, &ip.gateway) != (&now.addresses, &now.gateway) {
+        apply_addresses(section, ip, v6)?;
+    }
+    let takes_dns = match ip.method {
+        IpMethod::Automatic | IpMethod::Manual => true,
+        IpMethod::Shared => v6,
+        IpMethod::LinkLocal | IpMethod::Disabled => false,
+    };
+    if !takes_dns {
+        // NetworkManager refuses the connection with any of them.
+        for key in ["dns", "dns-data", "dns-search"] {
+            section.remove(key);
+        }
+    } else if ip.dns != now.dns {
+        apply_dns(section, &ip.dns, &now.dns, v6)?;
+    }
+    Ok(())
+}
+
+fn apply_addresses(section: &mut Props, ip: &IpSettings, v6: bool) -> Result<(), ServiceError> {
+    let kept: Vec<Props> = get(section, "address-data").unwrap_or_default();
+    let mut data: Vec<HashMap<String, Value>> = Vec::new();
+    for text in ip.addresses.iter().map(|a| a.trim()) {
+        if text.is_empty() {
+            continue;
+        }
+        // One that was there keeps what else it says, like its label.
+        if let Some(a) = kept
+            .iter()
+            .find(|a| address_text(a).as_deref() == Some(text))
+        {
+            let a = a.iter().map(|(k, v)| (k.clone(), Value::from(v.clone())));
+            data.push(a.collect());
+            continue;
+        }
+        let (address, prefix) = text.split_once('/').unwrap_or((text, ""));
+        let address = ip_address(address, v6)?;
+        let longest = if v6 { 128 } else { 32 };
+        let prefix: u32 = match prefix.trim() {
+            "" if v6 => 64,
+            "" => 24,
+            p => p
+                .parse()
+                .ok()
+                .filter(|p| *p <= longest)
+                .ok_or_else(|| bad("a prefix", p))?,
+        };
+        data.push(HashMap::from([
+            ("address".to_owned(), Value::from(address.to_string())),
+            ("prefix".to_owned(), Value::from(prefix)),
+        ]));
+    }
+    if data.is_empty() && ip.method == IpMethod::Manual {
+        return Err(ServiceError::Failed(
+            "a manual configuration needs an address".into(),
+        ));
+    }
+    for key in ["addresses", "address-data", "gateway"] {
         section.remove(key);
     }
-    section.insert("method".into(), owned(Value::from(ip.method.name()))?);
-    if ip.method == IpMethod::Manual {
-        let mut data: Vec<HashMap<String, Value>> = Vec::new();
-        for text in ip.addresses.iter().filter(|a| !a.trim().is_empty()) {
-            let (address, prefix) = text.trim().split_once('/').unwrap_or((text.trim(), ""));
-            let address = ip_address(address, v6)?;
-            let longest = if v6 { 128 } else { 32 };
-            let prefix: u32 = match prefix.trim() {
-                "" if v6 => 64,
-                "" => 24,
-                p => p
-                    .parse()
-                    .ok()
-                    .filter(|p| *p <= longest)
-                    .ok_or_else(|| bad("a prefix", p))?,
-            };
-            data.push(HashMap::from([
-                ("address".to_owned(), Value::from(address.to_string())),
-                ("prefix".to_owned(), Value::from(prefix)),
-            ]));
-        }
-        if data.is_empty() {
-            return Err(ServiceError::Failed(
-                "a manual configuration needs an address".into(),
-            ));
-        }
-        section.insert("address-data".into(), owned(Value::from(data))?);
-        if !ip.gateway.trim().is_empty() {
-            let gateway = ip_address(&ip.gateway, v6)?;
-            section.insert("gateway".into(), owned(Value::from(gateway.to_string()))?);
-        }
+    section.insert("address-data".into(), owned(Value::from(data))?);
+    if !ip.gateway.trim().is_empty() {
+        let gateway = ip_address(&ip.gateway, v6)?;
+        section.insert("gateway".into(), owned(Value::from(gateway.to_string()))?);
     }
-    if ip.method == IpMethod::Disabled {
+    Ok(())
+}
+
+/// Writes the DNS servers in the form the section has them in: `dns-data`, or else the binary
+/// `dns`, which every NetworkManager takes. Those of `now` are taken as they are.
+fn apply_dns(
+    section: &mut Props,
+    dns: &[String],
+    now: &[String],
+    v6: bool,
+) -> Result<(), ServiceError> {
+    let had_dns_data = section.contains_key("dns-data");
+    let mut texts: Vec<String> = Vec::new();
+    for text in dns.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        texts.push(if now.iter().any(|n| n == text) {
+            text.to_owned()
+        } else {
+            ip_address(text, v6)?.to_string()
+        });
+    }
+    section.remove("dns");
+    section.remove("dns-data");
+    if texts.is_empty() {
         return Ok(());
     }
-    let mut dns = Vec::new();
-    for text in ip.dns.iter().filter(|d| !d.trim().is_empty()) {
-        dns.push(ip_address(text, v6)?);
-    }
-    if dns.is_empty() {
+    if had_dns_data {
+        section.insert("dns-data".into(), owned(Value::from(texts))?);
         return Ok(());
+    }
+    let mut numbers: Vec<u32> = Vec::new();
+    let mut bytes: Vec<Vec<u8>> = Vec::new();
+    for text in &texts {
+        match ip_address(text, v6)? {
+            IpAddr::V4(a) => numbers.push(u32::from_ne_bytes(a.octets())),
+            IpAddr::V6(a) => bytes.push(a.octets().to_vec()),
+        }
     }
     let binary = if v6 {
-        let bytes: Vec<Vec<u8>> = dns
-            .iter()
-            .filter_map(|a| match a {
-                IpAddr::V6(a) => Some(a.octets().to_vec()),
-                IpAddr::V4(_) => None,
-            })
-            .collect();
-        owned(Value::from(bytes))?
+        Value::from(bytes)
     } else {
-        let numbers: Vec<u32> = dns
-            .iter()
-            .filter_map(|a| match a {
-                IpAddr::V4(a) => Some(u32::from_ne_bytes(a.octets())),
-                IpAddr::V6(_) => None,
-            })
-            .collect();
-        owned(Value::from(numbers))?
+        Value::from(numbers)
     };
-    section.insert("dns".into(), binary);
-    if had_dns_data {
-        let texts: Vec<String> = dns.iter().map(IpAddr::to_string).collect();
-        section.insert("dns-data".into(), owned(Value::from(texts))?);
-    }
+    section.insert("dns".into(), owned(binary)?);
     Ok(())
 }
 
@@ -882,10 +964,11 @@ fn apply_settings(
     let key = changed.key.as_deref().filter(|k| !k.is_empty());
     if let (Some(key), Some(section)) = (key, settings.get_mut("802-11-wireless-security")) {
         // Kept by NetworkManager rather than asked of an agent each time.
-        let (name, flags) = if string(section, "key-mgmt") == "none" {
-            ("wep-key0", "wep-key-flags")
-        } else {
-            ("psk", "psk-flags")
+        let (name, flags) = match string(section, "key-mgmt").as_str() {
+            "none" => ("wep-key0", "wep-key-flags"),
+            "wpa-psk" | "sae" => ("psk", "psk-flags"),
+            // Enterprise networks have no one key.
+            _ => return Err(ServiceError::Unsupported),
         };
         section.insert(name.into(), owned(Value::from(key))?);
         section.insert(flags.into(), owned(Value::from(0u32))?);
@@ -1031,6 +1114,10 @@ fn paths(p: &Props, name: &str) -> Vec<String> {
         .into_iter()
         .map(|p| p.to_string())
         .collect()
+}
+
+fn active_state(p: &Props) -> ActivationState {
+    ActivationState::of(get(p, "State").unwrap_or(0))
 }
 
 fn device_type(p: &Props) -> u32 {
@@ -1195,10 +1282,17 @@ impl Model {
             .saved
             .iter()
             .map(|(path, c)| {
+                // Connecting again, there are two for a moment: the one going and the one coming.
                 let active = self
                     .active
                     .iter()
-                    .find(|(_, a)| object(a, "Connection").as_deref() == Some(path.as_str()));
+                    .filter(|(_, a)| object(a, "Connection").as_deref() == Some(path.as_str()))
+                    .max_by_key(|(_, a)| match active_state(a) {
+                        ActivationState::Activated => 3,
+                        ActivationState::Activating => 2,
+                        ActivationState::Deactivating => 1,
+                        ActivationState::Inactive => 0,
+                    });
                 SavedConnection {
                     name: c.name.clone(),
                     uuid: c.uuid.clone(),
@@ -1206,9 +1300,7 @@ impl Model {
                     type_name: c.type_name.clone(),
                     ssid: c.ssid.clone(),
                     autoconnect: c.autoconnect,
-                    state: active.map_or(ActivationState::Inactive, |(_, a)| {
-                        ActivationState::of(get(a, "State").unwrap_or(0))
-                    }),
+                    state: active.map_or(ActivationState::Inactive, |(_, a)| active_state(a)),
                     interface: c.interface.clone(),
                     last_used: c.last_used,
                     path: path.clone(),
@@ -1350,7 +1442,17 @@ async fn serve(conn: &zbus::Connection) {
             } else {
                 continue;
             };
+            let new_state = changed.contains_key("State");
             props.extend(changed);
+            // When a connection was last used changes with this, and NetworkManager doesn't tell.
+            if new_state
+                && let Some(saved) = model
+                    .active
+                    .get(&path)
+                    .and_then(|a| object(a, "Connection"))
+            {
+                model.read_saved(conn, &saved).await;
+            }
         } else if interface == SETTINGS_IFACE
             && (member == "NewConnection" || member == "ConnectionRemoved")
         {
@@ -1463,5 +1565,122 @@ mod tests {
         ]);
         let path = model.device(WIFI).map(|(path, _)| path.as_str());
         assert_eq!(path, Some("/org/freedesktop/NetworkManager/Devices/3"));
+    }
+
+    fn section(values: Vec<(&str, OwnedValue)>) -> Props {
+        values.into_iter().map(|(k, v)| (k.into(), v)).collect()
+    }
+
+    fn addresses(list: &[(&str, u32)]) -> OwnedValue {
+        let list: Vec<HashMap<String, Value<'static>>> = list
+            .iter()
+            .map(|(a, prefix)| {
+                HashMap::from([
+                    ("address".to_owned(), Value::from((*a).to_owned())),
+                    ("prefix".to_owned(), Value::from(*prefix)),
+                    ("label".to_owned(), Value::from(format!("eth0:{a}"))),
+                ])
+            })
+            .collect();
+        value(list)
+    }
+
+    #[test]
+    fn a_new_name_leaves_the_addresses_as_they_are() {
+        let tls = || value(vec!["1.1.1.1#cloudflare-dns.com".to_owned()]);
+        for (name, values) in [
+            (
+                "ipv4",
+                vec![
+                    ("method", value("shared")),
+                    ("address-data", addresses(&[("10.0.0.1", 24)])),
+                ],
+            ),
+            (
+                "ipv4",
+                vec![
+                    ("method", value("auto")),
+                    ("address-data", addresses(&[("10.0.0.9", 24)])),
+                    ("dns-data", tls()),
+                ],
+            ),
+            // By its routes alone.
+            ("ipv4", vec![("method", value("manual"))]),
+            ("ipv6", vec![("method", value("ignore"))]),
+            ("ipv6", vec![("method", value("dhcp"))]),
+        ] {
+            let before = section(values);
+            let mut settings: Settings = HashMap::from([(name.to_owned(), before.clone())]);
+            let mut changed = common_settings(&settings);
+            changed.name = "new".into();
+            apply_settings(&mut settings, &changed).unwrap();
+            assert_eq!(settings[name], before);
+            assert_eq!(string(&settings["connection"], "id"), "new");
+        }
+    }
+
+    #[test]
+    fn only_what_changed_of_the_addresses_is_written() {
+        let mut s = section(vec![
+            ("method", value("manual")),
+            ("address-data", addresses(&[("10.0.0.1", 24)])),
+            ("gateway", value("10.0.0.254")),
+            ("dns-data", value(vec!["1.1.1.1#one.one".to_owned()])),
+            ("dns-search", value(vec!["lan".to_owned()])),
+        ]);
+        let mut ip = ip_settings(&s, false);
+        ip.addresses.push("10.0.0.2".into());
+        ip.dns.push("9.9.9.9".into());
+        apply_ip(&mut s, &ip, false).unwrap();
+        let now = ip_settings(&s, false);
+        assert_eq!(now.addresses, ["10.0.0.1/24", "10.0.0.2/24"]);
+        assert_eq!(now.gateway, "10.0.0.254");
+        assert_eq!(now.dns, ["1.1.1.1#one.one", "9.9.9.9"]);
+        let data: Vec<Props> = get(&s, "address-data").unwrap();
+        assert_eq!(string(&data[0], "label"), "eth0:10.0.0.1");
+
+        // What the method doesn't take goes, or NetworkManager would refuse it.
+        ip.method = IpMethod::Disabled;
+        apply_ip(&mut s, &ip, false).unwrap();
+        assert_eq!(s, section(vec![("method", value("disabled"))]));
+    }
+
+    #[test]
+    fn old_forms_are_not_written_back_beside_the_new() {
+        let old = || value(vec![0x01010101u32]);
+        let tls = value(vec!["1.1.1.1#one.one".to_owned()]);
+        let mut settings: Settings = HashMap::from([
+            (
+                "ipv4".to_owned(),
+                section(vec![("dns", old()), ("dns-data", tls.clone())]),
+            ),
+            // A NetworkManager without `dns-data`.
+            ("ipv6".to_owned(), section(vec![("dns", old())])),
+        ]);
+        drop_legacy(&mut settings);
+        assert_eq!(settings["ipv4"], section(vec![("dns-data", tls)]));
+        assert_eq!(settings["ipv6"], section(vec![("dns", old())]));
+    }
+
+    #[test]
+    fn a_connection_connecting_again_is_connecting() {
+        let active = |state: u32| {
+            let connection = OwnedObjectPath::try_from("/c/1").expect("a path");
+            section(vec![
+                ("Connection", value(connection)),
+                ("State", value(state)),
+            ])
+        };
+        let model = Model {
+            saved: BTreeMap::from([("/c/1".to_owned(), Saved::default())]),
+            active: BTreeMap::from([
+                ("/a/10".to_owned(), active(1)),
+                ("/a/9".to_owned(), active(3)),
+            ]),
+            ..Default::default()
+        };
+        let c = &model.connections()[0];
+        assert_eq!(c.state, ActivationState::Activating);
+        assert_eq!(c.active.as_deref(), Some("/a/10"));
     }
 }

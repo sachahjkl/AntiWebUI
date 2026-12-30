@@ -232,9 +232,11 @@ impl AudioDevice {
         balance_of(&self.volumes, &self.positions)
     }
 
-    /// Sets the balance, as [`AudioDevice::balance`] reads it, at the same volume.
+    /// Sets the balance, as [`AudioDevice::balance`] reads it: the louder side stays as loud, the
+    /// channels of a side keep their share of it, and those on neither side, like the center and
+    /// the subwoofer, stay as they are.
     pub fn set_balance(&self, balance: f64) -> Task<Result<(), ServiceError>> {
-        self.set_volumes(&with_balance(&self.volumes, &self.positions, balance))
+        Task::ready(with_pw(|pw| pw.set_balance(self.id, balance)))
     }
 
     /// Uses the port [`AudioPort::index`] of its card, like headphones rather than speakers.
@@ -254,7 +256,8 @@ impl AudioStream {
     }
 
     /// Sends it to `device`, or takes it from there when it records: WirePlumber links it again,
-    /// and remembers the choice for the program.
+    /// and remembers the choice for the program. Sent to the default device, it follows the default
+    /// one from then on, as in PulseAudio. A program that plays can't go to a source.
     pub fn move_to(&self, device: &AudioDevice) -> Task<Result<(), ServiceError>> {
         Task::ready(with_pw(|pw| pw.move_stream(self.id, device.id)))
     }
@@ -284,41 +287,47 @@ fn side(position: &str) -> Option<bool> {
     }
 }
 
+/// How loud the left channels and the right ones are on average, when there are both.
+fn sides(volumes: &[f64], positions: &[String]) -> Option<(f64, f64)> {
+    let average = |right: bool| {
+        let of: Vec<f64> = volumes
+            .iter()
+            .zip(positions)
+            .filter(|(_, p)| side(p) == Some(right))
+            .map(|(&v, _)| v)
+            .collect();
+        (!of.is_empty()).then(|| of.iter().sum::<f64>() / of.len() as f64)
+    };
+    Some((average(false)?, average(true)?))
+}
+
 /// The balance of volumes, as PulseAudio reckons it: the quieter side's share of the louder.
 fn balance_of(volumes: &[f64], positions: &[String]) -> f64 {
-    let (mut left, mut right) = (0.0f64, 0.0f64);
-    let (mut lefts, mut rights) = (0u32, 0u32);
-    for (&v, p) in volumes.iter().zip(positions) {
-        match side(p) {
-            Some(false) => (left, lefts) = (left + v, lefts + 1),
-            Some(true) => (right, rights) = (right + v, rights + 1),
-            None => {}
-        }
-    }
-    if lefts == 0 || rights == 0 {
-        return 0.0;
-    }
-    let (left, right) = (left / lefts as f64, right / rights as f64);
-    if left == right {
-        0.0
-    } else if left > right {
-        right / left - 1.0
-    } else {
-        1.0 - left / right
+    match sides(volumes, positions) {
+        Some((left, right)) if left > right => right / left - 1.0,
+        Some((left, right)) if left < right => 1.0 - left / right,
+        _ => 0.0,
     }
 }
 
-/// `volumes` with the balance given, at the loudest of them.
+/// `volumes` with the balance given, as PulseAudio sets it: each side as a whole is made louder or
+/// quieter, and the channels on neither stay.
 fn with_balance(volumes: &[f64], positions: &[String], balance: f64) -> Vec<f64> {
+    let Some((left, right)) = sides(volumes, positions) else {
+        return volumes.to_vec();
+    };
     let balance = balance.clamp(-1.0, 1.0);
-    let loudest = volumes.iter().copied().fold(0.0, f64::max);
+    let loudest = left.max(right);
+    let to_left = loudest * (1.0 - balance.max(0.0));
+    let to_right = loudest * (1.0 + balance.min(0.0));
+    let scaled = |v: f64, from: f64, to: f64| if from > 0.0 { v * (to / from) } else { to };
     volumes
         .iter()
         .enumerate()
-        .map(|(i, _)| match positions.get(i).and_then(|p| side(p)) {
-            Some(false) if balance > 0.0 => loudest * (1.0 - balance),
-            Some(true) if balance < 0.0 => loudest * (1.0 + balance),
-            _ => loudest,
+        .map(|(i, &v)| match positions.get(i).and_then(|p| side(p)) {
+            Some(false) => scaled(v, left, to_left),
+            Some(true) => scaled(v, right, to_right),
+            None => v,
         })
         .collect()
 }
@@ -691,6 +700,13 @@ impl State {
         self.set_volumes(id, &volumes)
     }
 
+    fn set_balance(&mut self, id: u32, balance: f64) -> Result<(), ServiceError> {
+        let node = self.node(id)?;
+        let route = self.route(node).map(|(r, _)| r);
+        let now: Vec<f64> = volumes(node, route).iter().map(|&v| cubic(v)).collect();
+        self.set_volumes(id, &with_balance(&now, &positions(node, route), balance))
+    }
+
     fn set_volumes(&mut self, id: u32, volumes: &[f64]) -> Result<(), ServiceError> {
         let node = self.node(id)?;
         if volumes.is_empty() {
@@ -745,12 +761,23 @@ impl State {
     }
 
     /// Asks WirePlumber to link the stream `id` to the device `device`, as pipewire-pulse does
-    /// for `move-sink-input`: `target.object` names the device by its serial.
+    /// for `move-sink-input`: `target.object` names the device by its serial, or is -1 for the
+    /// default device, which takes away the choice made before.
     fn move_stream(&mut self, id: u32, device: u32) -> Result<(), ServiceError> {
-        self.node(id)?;
+        let stream = self.node(id)?;
         let target = self.node(device)?;
+        // A program may record what a sink plays, but none plays to a source.
+        if stream.kind == Kind::Playback && target.kind != Kind::Sink {
+            return Err(ServiceError::Failed("can't play to a source".into()));
+        }
+        let default = match stream.kind {
+            Kind::Recording => &self.default_source,
+            _ => &self.default_sink,
+        };
         let serial = prop(target, "object.serial");
-        let (kind, value) = if serial.is_empty() {
+        let (kind, value) = if default.as_ref() == target.props.get("node.name") {
+            (Some(c"Spa:Id"), "-1".to_owned())
+        } else if serial.is_empty() {
             (None, prop(target, "node.name"))
         } else {
             (Some(c"Spa:Id"), serial)
@@ -823,7 +850,6 @@ impl State {
             let route = self.route(n).map(|(r, _)| r);
             let linear = volumes(n, route);
             let (ports, port) = self.ports(n);
-            let map = route.and_then(|r| r.props.channel_map.as_ref());
             AudioDevice {
                 id: n.id,
                 name: prop(n, "node.name"),
@@ -836,14 +862,7 @@ impl State {
                 muted: route.and_then(|r| r.props.mute).unwrap_or(n.muted),
                 channels: linear.len() as u32,
                 volumes: linear.iter().map(|&v| cubic(v)).collect(),
-                positions: match map {
-                    Some(map) if map.len() == linear.len() => map
-                        .iter()
-                        .map(|&p| pod::channel_name(p).to_owned())
-                        .collect(),
-                    _ if n.positions.len() == linear.len() => n.positions.clone(),
-                    _ => positions_in(&prop(n, "audio.position")),
-                },
+                positions: positions(n, route),
                 card: prop(n, "device.id").parse().ok(),
                 ports,
                 port,
@@ -937,6 +956,20 @@ fn volumes<'a>(n: &'a Node, route: Option<&'a pod::Route>) -> &'a [f32] {
     route
         .and_then(|r| r.props.volumes.as_deref())
         .unwrap_or(&n.volumes)
+}
+
+/// Where each of the `volumes` of a node goes: as its route says, else as its own `Props` do, else
+/// as its properties do.
+fn positions(n: &Node, route: Option<&pod::Route>) -> Vec<String> {
+    let channels = volumes(n, route).len();
+    match route.and_then(|r| r.props.channel_map.as_ref()) {
+        Some(map) if map.len() == channels => map
+            .iter()
+            .map(|&p| pod::channel_name(p).to_owned())
+            .collect(),
+        _ if n.positions.len() == channels => n.positions.clone(),
+        _ => positions_in(&prop(n, "audio.position")),
+    }
 }
 
 /// The loudest channel's volume, as PulseAudio shows a device's.
@@ -1392,6 +1425,25 @@ mod tests {
         // Mono has no sides.
         assert_eq!(balance_of(&[0.5], &["MONO".to_owned()]), 0.0);
         assert_eq!(positions_in("[ FL, FR ]"), stereo);
+    }
+
+    #[test]
+    fn balance_leaves_the_rest_of_surround_sound_as_it_is() {
+        let at = positions_in("FL,FR,FC,LFE,RL,RR");
+        let volumes = [0.8, 0.8, 0.8, 0.2, 0.4, 0.4];
+        let near = |a: Vec<f64>, b: [f64; 6]| {
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9), "{a:?}");
+        };
+        near(with_balance(&volumes, &at, 0.0), volumes);
+        let left = with_balance(&volumes, &at, -0.5);
+        assert!((balance_of(&left, &at) + 0.5).abs() < 1e-9);
+        near(left.clone(), [0.8, 0.4, 0.8, 0.2, 0.4, 0.2]);
+        near(with_balance(&left, &at, 0.0), volumes);
+        // A side that was silent comes back.
+        let stereo = positions_in("FL,FR");
+        assert_eq!(with_balance(&[0.8, 0.0], &stereo, 0.0), [0.8, 0.8]);
+        // Nothing to balance.
+        assert_eq!(with_balance(&[0.5], &positions_in("MONO"), 1.0), [0.5]);
     }
 
     #[test]

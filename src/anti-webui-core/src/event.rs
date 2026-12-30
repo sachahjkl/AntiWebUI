@@ -12,6 +12,28 @@ pub struct Modifiers {
     pub logo: bool,
 }
 
+/// Whether the keyboard is used as on macOS, where Command makes shortcuts and Option moves by words.
+/// In a browser, that is known only once it runs.
+#[cfg(not(target_arch = "wasm32"))]
+const fn apple_keys() -> bool {
+    cfg!(target_os = "macos")
+}
+
+#[cfg(target_arch = "wasm32")]
+static APPLE_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_arch = "wasm32")]
+fn apple_keys() -> bool {
+    APPLE_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Says that the browser runs on an Apple system.
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub fn set_apple_keys(on: bool) {
+    APPLE_KEYS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Modifiers {
     const NONE: Modifiers = Modifiers {
         shift: false,
@@ -60,32 +82,24 @@ impl Modifiers {
 
     /// The platform's primary shortcut modifier (Ctrl on Linux and Windows, Command on macOS).
     pub fn primary(&self) -> bool {
-        if cfg!(target_os = "macos") {
-            self.logo
-        } else {
-            self.ctrl
-        }
+        if apple_keys() { self.logo } else { self.ctrl }
     }
 
     /// What moves and deletes by words (Ctrl, or Option on macOS).
     pub fn word(&self) -> bool {
-        if cfg!(target_os = "macos") {
-            self.alt
-        } else {
-            self.ctrl
-        }
+        if apple_keys() { self.alt } else { self.ctrl }
     }
 
     /// What moves and deletes to the ends of lines and of the text with the arrows (Command on
     /// macOS; nothing elsewhere, where Home and End do).
     pub fn line(&self) -> bool {
-        cfg!(target_os = "macos") && self.logo
+        apple_keys() && self.logo
     }
 
     /// Whether a key pressed with these types its text: not with the modifiers of shortcuts. Option
     /// types characters on macOS.
     pub fn types_text(&self) -> bool {
-        if cfg!(target_os = "macos") {
+        if apple_keys() {
             !self.ctrl && !self.logo
         } else {
             !self.ctrl && !self.alt
@@ -94,11 +108,7 @@ impl Modifiers {
 
     /// What makes a drag copy instead of move (Ctrl, or Option on macOS).
     pub fn copies_drag(&self) -> bool {
-        if cfg!(target_os = "macos") {
-            self.alt
-        } else {
-            self.ctrl
-        }
+        if apple_keys() { self.alt } else { self.ctrl }
     }
 }
 
@@ -199,6 +209,8 @@ pub enum ScrollSource {
     Wheel,
     /// Fingers on a touch surface. Deltas are in physical pixels.
     Touchpad,
+    /// A finger on a touchscreen, which the content stays under. Deltas are in physical pixels.
+    Touch,
     /// Anything else. Deltas are in physical pixels.
     Unknown,
 }
@@ -220,6 +232,17 @@ pub enum ScrollPhase {
     /// Motion from inertia.
     Momentum,
     MomentumEnded,
+}
+
+/// What a finger on a touchscreen did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+    /// The system took it for something of its own: it isn't a tap, and what it was moving should
+    /// go back.
+    Cancelled,
 }
 
 /// Where a pinch is in a gesture.
@@ -297,6 +320,15 @@ pub enum WindowEvent {
         /// Milliseconds, monotonic, platform-defined origin.
         time: u32,
     },
+    /// A finger on a touchscreen, one at a time. Whether it taps, scrolls or drags is worked out
+    /// from what is under it, so the platform only says where it is.
+    Touch {
+        position: PointF,
+        phase: TouchPhase,
+        modifiers: Modifiers,
+        /// Milliseconds, monotonic, platform-defined origin.
+        time: u32,
+    },
     /// Fingers moved apart or together on a touch surface. `scale` is how many times bigger it got
     /// since the last one.
     Pinch {
@@ -312,6 +344,8 @@ pub enum WindowEvent {
         kind: ClipboardKind,
         text: String,
     },
+    /// Files, or a picture, that `PlatformRequest::PasteFiles` found.
+    PasteFiles(Vec<crate::files::ReceivedFile>),
     Focused(bool),
     /// The window went on all of the screen or came off it, for whatever reason.
     Fullscreen(bool),
@@ -349,6 +383,8 @@ pub enum WindowEvent {
         mime: String,
         bytes: Vec<u8>,
     },
+    /// The same in a browser, for files.
+    DropFiles(Vec<crate::files::ReceivedFile>),
     /// What `PlatformRequest::StartDrag` started is over.
     DragSourceEnded(DragResult),
 }

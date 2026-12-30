@@ -4,8 +4,9 @@ use crate::keyboard::{Keyboard, Repeat};
 use crate::popup::{Popup, SurfaceFrame};
 use anti_webui_core::event::{
     AXIS_MOTION_GAIN, ClipboardKind, ImeUpdate, PinchPhase, PointerButton, ScrollPhase,
-    ScrollSource, WindowEvent,
+    ScrollSource, TouchPhase, WindowEvent,
 };
+use anti_webui_core::files::PasteReader;
 use anti_webui_core::geometry::{PointF, PointI, Scale, SizeI};
 use anti_webui_core::platform::{CursorIcon, ImePurpose, ImeState, PopupId, PopupParams};
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{
     wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_subcompositor,
-    wl_surface,
+    wl_surface, wl_touch,
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
@@ -69,6 +70,18 @@ pub struct PointerFrame {
     pub source: Option<wl_pointer::AxisSource>,
     pub stopped: bool,
     pub time: u32,
+}
+
+/// The finger the window follows: the first one down. Others are left alone until it goes.
+pub struct ActiveTouch {
+    id: i32,
+    surface: SurfaceId,
+    /// Where the surface is in the window. Kept for when it goes with the finger still down, like
+    /// a menu that closes.
+    origin: PointI,
+    /// On the surface, in logical pixels.
+    position: (f64, f64),
+    time: u32,
 }
 
 pub use anti_webui_core::platform::SurfaceId;
@@ -142,6 +155,8 @@ pub struct State {
     pub pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     /// How big the pinch going on says it is, which it counts from where it began.
     pub pinch_scale: f64,
+    pub touch: Option<wl_touch::WlTouch>,
+    pub active_touch: Option<ActiveTouch>,
     pub keyboard: Option<wl_keyboard::WlKeyboard>,
     pub kb: Keyboard,
     /// What the keyboard is on, which the IME's cursor rectangle is relative to.
@@ -174,7 +189,7 @@ pub struct State {
         zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
         String,
     )>,
-    pub paste_tx: mpsc::Sender<(ClipboardKind, String)>,
+    pub paste_tx: mpsc::Sender<WindowEvent>,
     pub wake: OwnedFd,
     pub(crate) drag: crate::drag::DragState,
 
@@ -208,7 +223,7 @@ impl State {
         surface: wl_surface::WlSurface,
         role: SurfaceRole,
         logical_size: (i32, i32),
-        paste_tx: mpsc::Sender<(ClipboardKind, String)>,
+        paste_tx: mpsc::Sender<WindowEvent>,
         wake: OwnedFd,
         connection_popups: crate::grab::ConnectionPopups,
         mailbox: std::sync::Arc<crate::grab::Mailbox>,
@@ -255,6 +270,8 @@ impl State {
             pinch_gesture: None,
             pinch_scale: 1.0,
             hold_gesture: None,
+            touch: None,
+            active_touch: None,
             keyboard: None,
             kb: Keyboard::new(),
             keyboard_surface: SurfaceId::Window,
@@ -326,8 +343,11 @@ impl State {
 
     /// A position on a surface in window coordinates.
     pub(crate) fn physical_on(&self, surface: SurfaceId, x: f64, y: f64) -> PointF {
+        self.physical_from(self.surface_origin(surface), x, y)
+    }
+
+    fn physical_from(&self, origin: PointI, x: f64, y: f64) -> PointF {
         let s = self.scale.as_f64();
-        let origin = self.surface_origin(surface);
         PointF::new(
             (x * s) as f32 + origin.x as f32,
             (y * s) as f32 + origin.y as f32,
@@ -555,7 +575,7 @@ impl State {
             ClipboardKind::Primary => self.primary_source.as_ref().map(|(_, t)| t.clone()),
         };
         if let Some(text) = own {
-            let _ = self.paste_tx.send((kind, text));
+            let _ = self.paste_tx.send(WindowEvent::Paste { kind, text });
             let _ = rustix::io::write(&self.wake, &[1]);
             return;
         }
@@ -589,10 +609,46 @@ impl State {
             let mut buf = Vec::new();
             if file.read_to_end(&mut buf).is_ok() {
                 let text = String::from_utf8_lossy(&buf).replace("\r\n", "\n");
-                let _ = tx.send((kind, text));
+                let _ = tx.send(WindowEvent::Paste { kind, text });
                 if let Some(w) = wake {
                     let _ = rustix::io::write(&w, &[1]);
                 }
+            }
+        });
+    }
+
+    /// Starts reading the files on the clipboard, or its text or picture; what there is arrives
+    /// through the paste channel.
+    pub fn request_paste_files(&mut self, conn: &Connection) {
+        if self.data_source.is_some() {
+            // Ours is text.
+            return self.request_paste(conn, ClipboardKind::Clipboard);
+        }
+        let Some(offer) = self.selection_offer.clone() else {
+            return;
+        };
+        let formats = self.offers.get(&offer.id()).cloned().unwrap_or_default();
+        let (tx, conn) = (self.paste_tx.clone(), conn.clone());
+        let wake = self.wake.try_clone().ok();
+        std::thread::spawn(move || {
+            // If the offer is over by now, nothing is written and the pipe ends.
+            let event = PasteReader::new(&formats).read(|format| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                if let Ok((read, write)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+                {
+                    offer.receive(format.to_owned(), write.as_fd());
+                    let _ = conn.flush();
+                    drop(write);
+                    if std::fs::File::from(read).read_to_end(&mut bytes).is_err() {
+                        bytes.clear();
+                    }
+                }
+                bytes
+            });
+            let _ = tx.send(event);
+            if let Some(w) = wake {
+                let _ = rustix::io::write(&w, &[1]);
             }
         });
     }
@@ -818,6 +874,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 state.text_input = Some(mgr.get_text_input(seat, qh, ()));
             }
         }
+        if caps.contains(wl_seat::Capability::Touch) {
+            if state.touch.is_none() {
+                state.touch = Some(seat.get_touch(qh, ()));
+            }
+        } else if let Some(touch) = state.touch.take() {
+            release_touch(&touch);
+            state.touch_cancelled();
+        }
         if state.data_device.is_none()
             && let Some(mgr) = &state.data_device_manager
         {
@@ -900,6 +964,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 if pressed {
                     state.press_serial = serial;
                     state.drag.button_serial = serial;
+                    state.drag.origin = state.pointer_surface;
                 }
                 let button = match button {
                     0x110 => PointerButton::Primary,
@@ -1107,6 +1172,101 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()> for St
 }
 
 delegate_noop!(State: ignore zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
+
+pub(crate) fn release_touch(touch: &wl_touch::WlTouch) {
+    if touch.version() >= wl_touch::REQ_RELEASE_SINCE {
+        touch.release();
+    }
+}
+
+impl State {
+    /// Tells the core about the finger it follows. What it does is worked out there.
+    fn push_touch(&mut self, phase: TouchPhase) {
+        let Some(touch) = &self.active_touch else {
+            return;
+        };
+        let origin = match touch.surface {
+            SurfaceId::Popup(id) if !self.popups.contains_key(&id) => touch.origin,
+            surface => self.surface_origin(surface),
+        };
+        let (x, y) = touch.position;
+        let time = touch.time;
+        let position = self.physical_from(origin, x, y);
+        if let Some(touch) = &mut self.active_touch {
+            touch.origin = origin;
+        }
+        self.events.push(WindowEvent::Touch {
+            position,
+            phase,
+            modifiers: self.kb.modifiers,
+            time,
+        });
+    }
+
+    fn touch_cancelled(&mut self) {
+        self.push_touch(TouchPhase::Cancelled);
+        self.active_touch = None;
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Only one finger counts, so there is nothing for `frame` to hold together.
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                time,
+                surface,
+                id,
+                x,
+                y,
+            } => {
+                if state.active_touch.is_some() || !state.owns(&surface) {
+                    return;
+                }
+                let surface = surface_id(&surface);
+                state.input_serial = serial;
+                state.press_serial = serial;
+                state.drag.button_serial = serial;
+                state.drag.origin = surface;
+                state.active_touch = Some(ActiveTouch {
+                    id,
+                    surface,
+                    origin: state.surface_origin(surface),
+                    position: (x, y),
+                    time,
+                });
+                state.push_touch(TouchPhase::Began);
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                let Some(touch) = state.active_touch.as_mut().filter(|t| t.id == id) else {
+                    return;
+                };
+                touch.position = (x, y);
+                touch.time = time;
+                state.push_touch(TouchPhase::Moved);
+            }
+            wl_touch::Event::Up { serial, time, id } => {
+                let Some(touch) = state.active_touch.as_mut().filter(|t| t.id == id) else {
+                    return;
+                };
+                touch.time = time;
+                state.input_serial = serial;
+                state.push_touch(TouchPhase::Ended);
+                state.active_touch = None;
+            }
+            wl_touch::Event::Cancel => state.touch_cancelled(),
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(

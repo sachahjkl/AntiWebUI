@@ -339,6 +339,7 @@ impl RadioParts {
 
 fn radio_circle(on: impl Fn() -> bool + 'static) -> Div {
     div()
+        .relative()
         .flex_none()
         .w(16.0)
         .h(16.0)
@@ -352,6 +353,11 @@ fn radio_circle(on: impl Fn() -> bool + 'static) -> Div {
 
 fn radio_dot(on: impl Fn() -> bool + 'static) -> Div {
     div()
+        .absolute()
+        // Auto margins rather than the flex centering of the circle, which leaves the dot half a pixel
+        // off when the room left over is odd.
+        .inset(0.0)
+        .m(AUTO)
         .w(6.0)
         .h(6.0)
         .rounded(3.0)

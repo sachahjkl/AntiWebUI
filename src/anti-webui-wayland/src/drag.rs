@@ -27,8 +27,10 @@ pub(crate) struct DragIcon {
 }
 
 pub(crate) struct DragState {
-    /// The last press of a button: what `start_drag` needs, which keys don't change.
+    /// The last press of a button or a finger: what `start_drag` needs, which keys don't change.
     pub button_serial: u32,
+    /// What that press was on.
+    pub origin: SurfaceId,
     /// What this program offers while it drags something.
     source: Option<(wl_data_source::WlDataSource, DragOffer)>,
     pub icon: Option<DragIcon>,
@@ -52,6 +54,7 @@ impl Default for DragState {
         let (received_tx, received_rx) = mpsc::channel();
         Self {
             button_serial: 0,
+            origin: SurfaceId::Window,
             source: None,
             icon: None,
             source_action: DndAction::empty(),
@@ -105,7 +108,7 @@ impl State {
                 .push(WindowEvent::DragSourceEnded(DragResult::Cancelled));
             return;
         };
-        let Some(origin) = self.wl_surface(self.pointer_surface).cloned() else {
+        let Some(origin) = self.wl_surface(self.drag.origin).cloned() else {
             self.events
                 .push(WindowEvent::DragSourceEnded(DragResult::Cancelled));
             return;

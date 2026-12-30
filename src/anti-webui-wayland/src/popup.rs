@@ -330,6 +330,9 @@ impl State {
         if self.pointer_surface == SurfaceId::Popup(id) {
             self.pointer_surface = SurfaceId::Window;
         }
+        if self.drag.origin == SurfaceId::Popup(id) {
+            self.drag.origin = SurfaceId::Window;
+        }
         match p.role {
             Role::Xdg { xdg_surface, .. } => {
                 self.connection_popups.lock().destroy(&self.mailbox, id);

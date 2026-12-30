@@ -16,17 +16,19 @@ use crate::platform::{
 use crate::reactive::{Owner, batch, create_root};
 use crate::scene::Scene;
 use crate::scroll::{Booster, FLING_SPEED_RATIO, Fling, VelocityTracker};
+use crate::scrollbar::Thumb;
 use crate::settings::with_settings;
 use crate::text::edit::{EditOutcome, Motion};
 use crate::text::editor::EditorOutcome;
 use crate::text::selection::{self, Granularity};
 use crate::text::with_text;
+use crate::time::{Duration, Instant};
+use crate::touch::Touch;
 use crate::tree::{Document, Handler, Node, NodeId, NodeKind, popup_id, popup_node, with_doc};
 use crate::view::IntoView;
 use anti_webui_style::{AlignItems, Display, FlexDirection, Overflow, Style, UserSelect};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 const DOUBLE_CLICK_MS: u32 = 500;
 /// Logical pixels the pointer may move before it stops inertia: fingers rarely leave a touchpad at
@@ -91,21 +93,25 @@ pub struct Ui {
     /// The pointer hasn't moved since it came in or since a key was typed: nothing more is taken
     /// as hovered. What comes under it then got there itself, by coming up or moving under it,
     /// and isn't being pointed at; what was hovered stays while it is still under it.
-    pointer_still: bool,
+    pub(crate) pointer_still: bool,
     pub(crate) modifiers: Modifiers,
     pub(crate) press: Option<Press>,
+    /// The finger on the touchscreen.
+    pub(crate) touch: Option<Touch>,
     /// What is being dragged.
     pub(crate) drag: Option<DragSession>,
     /// What scrolls because of something held near its edge.
     pub(crate) edge: Option<EdgeScroll>,
     pub(crate) platform_drag: bool,
-    last_click: Option<(u32, PointF, PointerButton, u32)>,
+    pub(crate) last_click: Option<(u32, PointF, PointerButton, u32)>,
     /// The focus being set is reached with the keyboard.
     focus_by_keyboard: bool,
     pub(crate) cursor: Option<CursorIcon>,
     ime_sent: Option<Option<ImeState>>,
     /// Where a pending paste should go.
     paste_target: Option<NodeId>,
+    /// Where files go if a pending paste has some.
+    paste_files: Option<NodeId>,
     gesture: Option<ScrollGesture>,
     fling: Option<Fling>,
     booster: Option<Booster>,
@@ -197,6 +203,7 @@ impl Ui {
                 let was = crate::window::blocked();
                 crate::window::modal_child(opened);
                 if !was && crate::window::blocked() {
+                    self.touch = None;
                     self.cancel_press();
                     self.end_scroll_gesture();
                     self.set_hovered(Vec::new());
@@ -232,6 +239,7 @@ impl Ui {
             pointer_still: false,
             modifiers: Modifiers::default(),
             press: None,
+            touch: None,
             drag: None,
             edge: None,
             platform_drag: false,
@@ -240,6 +248,7 @@ impl Ui {
             cursor: None,
             ime_sent: None,
             paste_target: None,
+            paste_files: None,
             gesture: None,
             fling: None,
             booster: None,
@@ -366,6 +375,7 @@ impl Ui {
             }
             // What depends on the size of a node gets it before anything is painted.
             self.report_resized();
+            self.report_visible_parts();
             if !with_doc(|d| Self::needs_update(d)) {
                 break;
             }
@@ -388,6 +398,18 @@ impl Ui {
         }
     }
 
+    fn report_visible_parts(&mut self) {
+        for id in with_doc(|d| std::mem::take(&mut d.visibility.news)) {
+            let found = with_doc(|d| {
+                let part = (*d.visibility.watched.get(&id)?)?;
+                Some((d.get(id)?.listeners.visible_part.clone()?, part))
+            });
+            if let Some((f, part)) = found {
+                batch(|| f(part));
+            }
+        }
+    }
+
     /// Brings styles, layout and positions up to date. Returns whether anything moved.
     fn update_once(&mut self) -> bool {
         with_doc(|doc| {
@@ -398,8 +420,9 @@ impl Ui {
                     doc.dirty.style = false;
                 }
                 if doc.dirty.layout {
+                    let at_end = crate::visibility::at_end(doc);
                     layout_document(doc, ts);
-                    crate::visibility::keep_in_place(doc);
+                    crate::visibility::keep_in_place(doc, at_end);
                     doc.dirty.layout = false;
                     doc.dirty.position = true;
                     changed = true;
@@ -831,6 +854,7 @@ impl Ui {
                     | WindowEvent::PointerEntered { .. }
                     | WindowEvent::PointerButton { .. }
                     | WindowEvent::Scroll { .. }
+                    | WindowEvent::Touch { .. }
                     | WindowEvent::Pinch { .. }
                     | WindowEvent::Key(_)
                     | WindowEvent::Ime(_)
@@ -911,6 +935,15 @@ impl Ui {
                 self.pointer_still = false;
                 self.scroll(position, delta_x, delta_y, source, phase, time);
             }
+            WindowEvent::Touch {
+                position,
+                phase,
+                modifiers,
+                time,
+            } => {
+                self.modifiers = modifiers;
+                self.touch(position, phase, time);
+            }
             WindowEvent::Pinch {
                 position,
                 scale,
@@ -930,6 +963,16 @@ impl Ui {
             }
             WindowEvent::Ime(update) => self.ime(update),
             WindowEvent::Paste { text, .. } => self.paste(text),
+            WindowEvent::PasteFiles(files) => {
+                self.paste_target = None;
+                let drop = self
+                    .paste_files
+                    .take()
+                    .and_then(|id| with_doc(|d| d.get(id)?.listeners.drop.clone()));
+                if let Some(drop) = drop {
+                    drop.tell_files(&files, &crate::files::FilesFrom::Paste);
+                }
+            }
             WindowEvent::Focused(focused) => {
                 crate::window::tell_active(focused);
                 with_doc(|d| {
@@ -968,6 +1011,7 @@ impl Ui {
             | WindowEvent::DragLeft
             | WindowEvent::DragDropped { .. }
             | WindowEvent::DropData { .. }
+            | WindowEvent::DropFiles(_)
             | WindowEvent::DragSourceEnded(_)) => self.drag_event(event),
         }
         self.sync_ime();
@@ -1185,7 +1229,7 @@ impl Ui {
         self.start_requested_drag();
     }
 
-    fn pointer_down(&mut self, p: PointF, button: PointerButton, time: u32) {
+    pub(crate) fn pointer_down(&mut self, p: PointF, button: PointerButton, time: u32) {
         self.drop_stale_drag();
         self.ensure_layout();
         let target = self.hit_test(p);
@@ -1342,7 +1386,7 @@ impl Ui {
         self.gesture_pressed(p);
     }
 
-    fn pointer_up(&mut self, p: PointF, button: PointerButton) {
+    pub(crate) fn pointer_up(&mut self, p: PointF, button: PointerButton) {
         if self.drag_released(p) {
             return;
         }
@@ -1449,7 +1493,7 @@ impl Ui {
 
     /// Ends a press that will never see its release (e.g. the window lost focus), so handlers
     /// waiting for `pointer_up` do not stay stuck.
-    fn cancel_press(&mut self) {
+    pub(crate) fn cancel_press(&mut self) {
         self.edge = None;
         let Some(press) = self.press.take() else {
             return;
@@ -1473,7 +1517,7 @@ impl Ui {
         set_active(Vec::new());
     }
 
-    fn scroll(
+    pub(crate) fn scroll(
         &mut self,
         p: PointF,
         dx: f32,
@@ -1485,7 +1529,7 @@ impl Ui {
         let factor = with_settings(|s| match source {
             ScrollSource::Wheel => s.scroll.wheel_step * with_doc(|d| d.scale).as_f64() as f32,
             ScrollSource::Touchpad => s.scroll.touchpad_factor,
-            ScrollSource::Unknown => 1.0,
+            ScrollSource::Touch | ScrollSource::Unknown => 1.0,
         });
         let (dx, dy) = (dx * factor, dy * factor);
         match phase {
@@ -1525,7 +1569,7 @@ impl Ui {
     }
 
     /// The nodes a gesture at a point goes to, innermost first.
-    fn gesture_chain(&mut self, p: PointF) -> Option<Vec<NodeId>> {
+    pub(crate) fn gesture_chain(&mut self, p: PointF) -> Option<Vec<NodeId>> {
         self.ensure_layout();
         let target = self.hit_test(p).filter(|&t| {
             // Open menus take the input.
@@ -1603,6 +1647,11 @@ impl Ui {
         g.lifted = true;
         let velocity = g.velocity.velocity(time);
         let since_last = g.velocity.since_last(time);
+        // What a finger lets go of keeps its speed.
+        let ratio = match g.source {
+            ScrollSource::Touch => 1.0,
+            _ => FLING_SPEED_RATIO,
+        };
         self.deliver_scroll(Some(p), 0.0, 0.0, ScrollPhase::Lifted { fling });
         let booster = self.booster.take();
         let (scale, size) = with_doc(|d| (d.scale.as_f64() as f32, d.viewport));
@@ -1611,10 +1660,7 @@ impl Ui {
             .then_some(velocity)
             .flatten()
             .and_then(|v| {
-                let v = (
-                    v.0 / scale * FLING_SPEED_RATIO,
-                    v.1 / scale * FLING_SPEED_RATIO,
-                );
+                let v = (v.0 / scale * ratio, v.1 / scale * ratio);
                 let (v, boost) = booster
                     .as_ref()
                     .and_then(|b| b.boost(time, v))
@@ -1643,7 +1689,7 @@ impl Ui {
 
     /// Ends the current gesture and its inertia. Inertia from the platform is ignored from here
     /// on, up to the next gesture.
-    fn end_scroll_gesture(&mut self) {
+    pub(crate) fn end_scroll_gesture(&mut self) {
         self.fling = None;
         if self.gesture.as_ref().is_some_and(|g| g.lifted) {
             self.deliver_scroll(None, 0.0, 0.0, ScrollPhase::MomentumEnded);
@@ -1727,8 +1773,9 @@ impl Ui {
                 {
                     self.pointer_moved(p)
                 }
-                Some(p) => self.update_hover(p),
-                None => {}
+                // A finger that scrolls isn't pointing at anything.
+                Some(p) if source != ScrollSource::Touch => self.update_hover(p),
+                _ => {}
             }
         }
         if moving {
@@ -1905,6 +1952,14 @@ impl Ui {
         }
 
         let m = key.modifiers;
+        let pastes = (m.primary() && !m.shift && !m.alt && key.key.is_char('v'))
+            || (m.shift && matches!(key.key, Key::Named(NamedKey::Insert)));
+        if pastes {
+            if !key.repeat {
+                self.request_paste_files(focused);
+            }
+            return;
+        }
         match &key.key {
             Key::Named(NamedKey::Tab) if !m.ctrl && !m.alt => self.focus_next(m.shift),
             Key::Named(NamedKey::Escape) => {
@@ -2299,10 +2354,32 @@ impl Ui {
 
     fn request_paste(&mut self, id: NodeId) {
         self.paste_target = Some(id);
-        with_doc(|d| d.request(PlatformRequest::Paste(ClipboardKind::Clipboard)));
+        if !self.request_paste_files(Some(id)) {
+            with_doc(|d| d.request(PlatformRequest::Paste(ClipboardKind::Clipboard)));
+        }
+    }
+
+    /// Asks for files for whatever takes them around what has the focus, if anything does. Without
+    /// a focus the first that takes them does, going down from the root.
+    fn request_paste_files(&mut self, focused: Option<NodeId>) -> bool {
+        self.paste_files = with_doc(|d| match focused {
+            Some(id) => crate::drag::files_taker(d, id),
+            None => d.preorder().into_iter().find(|&id| {
+                !d.behind_fullscreen(id) && crate::drag::files_taker(d, id) == Some(id)
+            }),
+        });
+        if self.paste_files.is_some() {
+            with_doc(|d| d.request(PlatformRequest::PasteFiles));
+        }
+        self.paste_files.is_some()
     }
 
     fn paste(&mut self, text: String) {
+        self.paste_files = None;
+        if text.is_empty() {
+            self.paste_target = None;
+            return;
+        }
         let Some(id) = self
             .paste_target
             .take()
@@ -2735,7 +2812,8 @@ pub(crate) fn scroll_node(
     false
 }
 
-/// Hit-tests the scrollbar thumbs of `target`'s scroll containers.
+/// The scrollbar of `target`'s scroll containers at a point, whether it is a vertical one, and how far
+/// the point is from the start of its thumb.
 pub(crate) fn scrollbar_hit(
     doc: &Document,
     target: NodeId,
@@ -2751,23 +2829,18 @@ pub(crate) fn scrollbar_hit(
             continue;
         };
         let pad = n.padding_abs();
-        if n.computed.overflow_y == Overflow::Scroll
-            && n.content_size.height > pad.height
-            && p.x >= pad.right() as f32 - grab_width
-            && pad.contains(p)
-        {
-            let ratio = n.content_size.height as f32 / pad.height.max(1) as f32;
-            let grab = (p.y - pad.y as f32) * ratio - n.scroll.y as f32;
-            return Some((id, true, grab));
+        if !pad.contains(p) {
+            continue;
         }
-        if n.computed.overflow_x == Overflow::Scroll
-            && n.content_size.width > pad.width
-            && p.y >= pad.bottom() as f32 - grab_width
-            && pad.contains(p)
+        if p.x >= pad.right() as f32 - grab_width
+            && let Some(thumb) = Thumb::of(n, true, doc.scale)
         {
-            let ratio = n.content_size.width as f32 / pad.width.max(1) as f32;
-            let grab = (p.x - pad.x as f32) * ratio - n.scroll.x as f32;
-            return Some((id, false, grab));
+            return Some((id, true, p.y - thumb.rect.y as f32));
+        }
+        if p.y >= pad.bottom() as f32 - grab_width
+            && let Some(thumb) = Thumb::of(n, false, doc.scale)
+        {
+            return Some((id, false, p.x - thumb.rect.x as f32));
         }
     }
     None
@@ -2777,16 +2850,15 @@ fn scrollbar_drag(doc: &mut Document, id: NodeId, vertical: bool, grab: f32, p: 
     let Some(p) = doc.get(id).and_then(|n| doc.from_window(n, p)) else {
         return;
     };
+    let scale = doc.scale;
     let Some(n) = doc.get_mut(id) else { return };
-    let pad = n.padding_abs();
+    let Some(thumb) = Thumb::of(n, vertical, scale) else {
+        return;
+    };
     if vertical {
-        let ratio = n.content_size.height as f32 / pad.height.max(1) as f32;
-        let max = (n.content_size.height - pad.height).max(0);
-        n.scroll.y = (((p.y - pad.y as f32) * ratio - grab).round() as i32).clamp(0, max);
+        n.scroll.y = thumb.scroll_at(p.y - grab);
     } else {
-        let ratio = n.content_size.width as f32 / pad.width.max(1) as f32;
-        let max = (n.content_size.width - pad.width).max(0);
-        n.scroll.x = (((p.x - pad.x as f32) * ratio - grab).round() as i32).clamp(0, max);
+        n.scroll.x = thumb.scroll_at(p.x - grab);
     }
     doc.mark_scrolled(id);
 }

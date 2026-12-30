@@ -71,14 +71,28 @@ struct Runtime {
 }
 
 /// The runtime goes when its thread ends, after the windows and roots of the thread disposed of
-/// what they owned. The nodes left are dropped with a panic contained: their values and cleanups
+/// what they owned. The nodes left are dropped with panics contained: their values and cleanups
 /// may reach thread-locals that are gone by then, or a connection that failed, and a panic out of
-/// the destructor of a thread-local aborts the program.
+/// the destructor of a thread-local aborts the program. Each is dropped by itself, as a second
+/// panic while the first unwinds aborts it too.
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let nodes = std::mem::take(&mut self.nodes);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(nodes)));
+        for (_, node) in std::mem::take(&mut self.nodes) {
+            let Node {
+                value,
+                compute,
+                cleanups,
+                ..
+            } = node;
+            cleanups.into_iter().for_each(drop_contained);
+            drop_contained(compute);
+            drop_contained(value);
+        }
     }
+}
+
+fn drop_contained<T>(value: T) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(value)));
 }
 
 thread_local! {

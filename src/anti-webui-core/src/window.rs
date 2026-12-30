@@ -740,6 +740,8 @@ pub enum GpuBackend {
     /// OpenGL or OpenGL ES: what is left when none of the others can be had. Some effects cost
     /// more on it, and a `gpu_canvas` gets no sRGB view.
     Gl,
+    /// What a browser gives to programs on the web.
+    WebGpu,
     Other,
 }
 
@@ -770,6 +772,8 @@ pub enum GpuPresent {
     IoSurface,
     /// A swap chain of our own on DirectComposition (Windows), told what changed.
     DxgiSwapchain,
+    /// The `<canvas>` of a page. Only what changed is drawn, and all of it is then put on the page.
+    Canvas,
     /// wgpu's surface, what is left when none of the others can be had: all of the window is
     /// drawn each frame.
     Surface,
@@ -782,6 +786,7 @@ impl std::fmt::Display for GpuBackend {
             GpuBackend::Metal => "Metal",
             GpuBackend::Dx12 => "DirectX 12",
             GpuBackend::Gl => "OpenGL",
+            GpuBackend::WebGpu => "WebGPU",
             GpuBackend::Other => "other",
         })
     }
@@ -798,6 +803,7 @@ impl std::fmt::Display for GpuPresent {
             } => "dmabuf, implicit sync",
             GpuPresent::IoSurface => "IOSurface",
             GpuPresent::DxgiSwapchain => "DXGI swap chain",
+            GpuPresent::Canvas => "canvas",
             GpuPresent::Surface => "wgpu surface",
         })
     }
@@ -952,7 +958,7 @@ const ROOT_FRAME: std::time::Duration = std::time::Duration::from_micros(8_333);
 
 thread_local! {
     /// When the roots of this thread last ran their frame callbacks.
-    static ROOT_FRAME_AT: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static ROOT_FRAME_AT: Cell<Option<crate::time::Instant>> = const { Cell::new(None) };
 }
 
 /// Does for the roots of this thread what a `Ui` does for its window: takes what came through
@@ -960,7 +966,7 @@ thread_local! {
 /// pace them, frames come every [`ROOT_FRAME`] while something asks for them, so that what a
 /// root animates (a theme, a value the windows show) moves too.
 #[doc(hidden)]
-pub fn run_roots(now: std::time::Instant) {
+pub fn run_roots(now: crate::time::Instant) {
     let roots = roots();
     if roots.is_empty() {
         return;
@@ -993,12 +999,12 @@ pub fn run_roots(now: std::time::Instant) {
 
 /// When the roots of this thread next have something to do: a timer that is due, or a frame.
 #[doc(hidden)]
-pub fn roots_deadline() -> Option<std::time::Instant> {
+pub fn roots_deadline() -> Option<crate::time::Instant> {
     let wants: Vec<Wants> = roots().into_iter().map(|id| wants(id.0)).collect();
     let frame = wants.iter().any(|w| w.frame).then(|| {
         ROOT_FRAME_AT
             .with(Cell::get)
-            .map_or_else(std::time::Instant::now, |at| at + ROOT_FRAME)
+            .map_or_else(crate::time::Instant::now, |at| at + ROOT_FRAME)
     });
     wants.iter().filter_map(|w| w.timer).chain(frame).min()
 }
@@ -1245,8 +1251,8 @@ mod tests {
     use crate::animation::set_timeout;
     use crate::channel::pump;
     use crate::reactive::effect;
+    use crate::time::{Duration, Instant};
     use crate::view::div;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn a_drain_switches_only_to_the_windows_whose_channels_got_something() {
